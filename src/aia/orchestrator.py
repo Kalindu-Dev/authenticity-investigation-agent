@@ -25,24 +25,10 @@ class Investigation:
         self.replacements=0
         self.plan=None
         self.shared=SharedDiscovery(self)
+        self.scan_targets=set()
     def emit(self,role,event,message,target=None,details=None):
         self.emit_callback({'time':datetime.now(timezone.utc).isoformat(),'role':role,'event':event,
             'message':message,'target':target,'details':details or {},'usage':self.resources.snapshot()})
-    async def sample(self,identifier,depth=None):
-        self.resources.check()
-        cached=self.store.get(identifier)
-        depth=depth or self.settings.followup_comments
-        if cached and (cached.complete or len(cached.comments)>=depth):
-            return cached
-        if not cached and len(self.store.bundles())>=self.settings.max_videos:
-            raise BudgetExceeded('Video storage allowance exhausted')
-        remaining=self.settings.max_evidence-len(self.store.records())+(len(cached.comments) if cached else 0)
-        if remaining<=0:
-            raise BudgetExceeded('Evidence storage allowance exhausted')
-        bundle=await self.source.sample(identifier,min(depth,remaining),self.settings.followup_reply_requests)
-        if bundle.discussion.native_id!=identifier:
-            raise CollectionError('Source returned a different video')
-        return self.store.add(bundle)
     def additional(self,key):
         if self.original is None:
             return ()
@@ -70,18 +56,25 @@ class Investigation:
         return result
 
     def finish_wave(self,wave,status,refs):
-        for result in wave:
+        # Later shared pages can promote an earlier candidate. Recompute rather than freeze slots.
+        for result in self.outcomes:
             rows=self.additional(result['key'])
             result['additional_comments']=len(rows)
             result['additional_videos']=len({r.comment.discussion_key for r in rows})
+            previous=result['status']
             result['status']='sufficient' if self.sufficient(result['key']) else status
-            result['discovery']=refs
-            if result['origin']=='automatic':
-                if result['status']=='sufficient': self.automatic_sufficient+=1
-                elif result['status']=='insufficient evidence':
-                    self.emit('orchestrator','slot_released','Automatic candidate had insufficient evidence',result['key'])
-            self.emit('discovery','completed',result['status'],result['key'])
+            result['discovery']=list(range(len(self.shared.history)))
+            if previous!=result['status']:
+                self.emit('discovery','completed',result['status'],result['key'])
+        self.automatic_sufficient=sum(o['origin']=='automatic' and o['status']=='sufficient' for o in self.outcomes)
         self.checkpoint(self.report())
+
+    def discovery_progress(self):
+        return (self.resources.search_requests,self.resources.collection_requests,len(self.shared.queries),
+                len(self.shared.offered),len(self.shared.failed),len(self.shared.excluded),
+                sum(c['examined']+c.get('top_level_pages',0)+c.get('reply_pages',0) for c in self.shared.coverage.values()),
+                self.shared.uploads_done)
+
     async def execute(self,identifier,preview=None):
         s=self.settings
         try:
@@ -95,12 +88,14 @@ class Investigation:
         except Exception as exc:
             self.stop_reason='Unexpected execution failure: '+type(exc).__name__
             self.errors.append(self.stop_reason)
+        if self.resources.cancelled.is_set(): self.stop_reason='Cancelled'
         for o in self.outcomes:
-            if o['status']=='in progress':
+            if o['status']=='in progress' or (not o.get('analysis_status') and self.stop_reason in {'Cancelled','Time budget exhausted'}):
                 rows=self.additional(o['key'])
-                o['status']='interrupted'
+                o['status']='sufficient' if self.sufficient(o['key']) else 'interrupted'
                 o['additional_comments']=len(rows)
                 o['additional_videos']=len({r.comment.discussion_key for r in rows})
+        self.automatic_sufficient=sum(o['origin']=='automatic' and o['status']=='sufficient' for o in self.outcomes)
         self.emit('orchestrator','finished',self.stop_reason)
         report=self.report()
         self.checkpoint(report)
@@ -121,31 +116,44 @@ class Investigation:
         self.emit('planning','assignment','Plan topic discovery')
         try:
             self.plan=await self.backend.plan(self)
-            self.plan=Plan(topics=[x[:200] for x in self.plan.topics[:8] if x.strip()],
-                           queries=[x[:250] for x in self.plan.queries[:8] if x.strip()])
+            self.plan=Plan(topics=[x[:200] for x in self.plan.topics[:20] if x.strip()],
+                           queries=[x[:250] for x in self.plan.queries[:20] if x.strip()])
         except AIAError as exc:
             self.errors.append('Planning: '+str(exc))
             self.plan=Plan(topics=[bundle.discussion.title[:200]],queries=[bundle.discussion.title[:200]])
         self.emit('planning','completed','Discovery plan ready')
         self.checkpoint(self.report())
-        pool=automatic[:s.maximum_candidates]
+        pool=automatic[:s.maximum_candidates] if s.automatic_target else []
+        # Fix the bounded eligible set for this job. New automatic slots can reuse earlier pages
+        # without retaining arbitrary non-candidate comment bodies or re-fetching a video.
+        self.scan_targets={a.key for a in manual+pool}
+        self.shared.seed()
         initial=min(s.automatic_target,len(pool))
         wave=[self.new_outcome(a,True) for a in manual]+[self.new_outcome(a,False) for a in pool[:initial]]
         position=initial
         discovery_status='insufficient evidence'
         while wave:
+            before=self.discovery_progress()
             discovery_status,refs=await self.shared.run(wave)
             self.finish_wave(wave,discovery_status,refs)
             if discovery_status in {'technical failure','budget limited'} or self.global_collection_exhausted(): break
-            slots=min(s.automatic_target-self.automatic_sufficient,len(pool)-position)
-            if slots<=0: break
-            wave=[]
+            slots=min(max(0,s.automatic_target-self.automatic_sufficient),len(pool)-position)
             for account in pool[position:position+slots]:
                 self.replacements+=1
                 self.emit('orchestrator','replacement','Next ranked automatic candidate selected',account.key)
-                wave.append(self.new_outcome(account,False))
+                self.new_outcome(account,False)
             position+=slots
-        # Freeze accepted slots at discovery time; later shared samples may add evidence.
+            if slots: self.finish_wave(wave,discovery_status,refs)
+            # The automatic ceiling limits admissions, not further discovery of existing candidates.
+            wave=[o for o in self.outcomes if not self.discovery_goal(o['key']) and
+                  (o['origin']=='user' or o['status']=='sufficient' or self.automatic_sufficient<s.automatic_target)]
+            if not wave or not self.shared.work_possible():
+                # No pending work; admit any remaining bounded replacements using already collected evidence.
+                if slots and self.automatic_sufficient<s.automatic_target and position<len(pool):
+                    wave=[o for o in self.outcomes if not self.discovery_goal(o['key'])]
+                    continue
+                break
+            if before==self.discovery_progress() and not slots: break
         accepted=[r for r in self.outcomes if r['status']=='sufficient']
         for result in accepted:
             self.resources.check()
@@ -186,13 +194,17 @@ class Investigation:
             except AIAError as exc:
                 self.errors.append('Collective: '+str(exc))
             self.emit('collective','completed','Collective analysis finished')
-        if self.automatic_sufficient>=s.automatic_target:
-            self.stop_reason='Automatic target reached'
+        if self.automatic_sufficient>=s.automatic_target and all((o['origin']!='user' and o['status']!='sufficient') or self.discovery_goal(o['key']) for o in self.outcomes):
+            self.stop_reason='Automatic target reached' if s.automatic_target else 'Manual discovery goals reached'
         elif self.global_collection_exhausted() or discovery_status=='budget limited':
             self.stop_reason='Discovery allowance reached'
         elif discovery_status=='technical failure':
             self.stop_reason='Discovery stopped after technical failure'
-        elif self.automatic_attempted>=s.maximum_candidates:
+        elif self.automatic_sufficient>=s.automatic_target and s.automatic_target:
+            self.stop_reason='Automatic target reached; remaining desired evidence depth not met'
+        elif discovery_status=='coverage limited':
+            self.stop_reason='Configured discovery coverage limits reached'
+        elif s.automatic_target and self.automatic_attempted>=s.maximum_candidates:
             self.stop_reason='Maximum automatic candidates reached'
         else:
             self.stop_reason='Candidate queue ended or discovery stopped'
@@ -204,19 +216,23 @@ class Investigation:
             outcomes.append({**o,'final_additional_comments':len(extra),'final_additional_videos':len({r.comment.discussion_key for r in extra})})
         rows=self.store.records(accounts=targets)
         original_rows=self.store.records(discussion=self.original.discussion.key) if self.original else ()
-        evidence={r.evidence_id:r for r in (*original_rows,*rows)}
+        parents={(r.comment.discussion_key,r.comment.parent_id) for r in rows if r.comment.parent_id}
+        context=tuple(r for r in self.store.records() if (r.comment.discussion_key,r.comment.native_id) in parents)
+        evidence={r.evidence_id:r for r in (*original_rows,*rows,*context)}
         patterns=participation_patterns(tuple(evidence.values()),targets,limit=20)
-        return {'schema_version':3,'source':'synthetic' if self.source.synthetic else 'live YouTube API',
+        return {'schema_version':4,'source':'synthetic' if self.source.synthetic else 'live YouTube API',
                 'backend':self.backend.name,'model':getattr(self.backend,'model_name',None),'settings':self.settings.model_dump(mode='json'),
                 'original':self.original.discussion.model_dump(mode='json') if self.original else None,
                 'plan':self.plan.model_dump(mode='json') if self.plan else None,
                 'stop_reason':self.stop_reason,'errors':self.errors,'automatic_attempted':self.automatic_attempted,
                 'automatic_sufficient':self.automatic_sufficient,'replacements':self.replacements,
-                'outcomes':outcomes,'shared_discovery':self.shared.history,'collective':self.collective,'usage':self.resources.snapshot(),
+                'outcomes':outcomes,'scan_eligible_accounts':len(self.scan_targets),'discovery_summary':self.shared.summary(),'shared_discovery':self.shared.history,'collective':self.collective,'usage':self.resources.snapshot(),
                 'coverage':[{'video':b.discussion.model_dump(mode='json'),'sampled':len(b.comments),
-                             'complete':b.complete,'limitations':b.limitations,'top_level':sum(c.parent_id is None for c in b.comments),'replies':sum(c.parent_id is not None for c in b.comments)} for b in self.store.bundles()],
+                             'complete':b.complete,'limitations':b.limitations,'top_level':sum(c.parent_id is None for c in b.comments),'replies':sum(c.parent_id is not None for c in b.comments),
+                             **self.shared.coverage.get(b.discussion.native_id,{})} for b in self.store.bundles()],
                 'evidence':[r.model_dump(mode='json') for r in evidence.values()],
                 'reply_interactions':reply_interactions(tuple(evidence.values()),targets),
                 'participation':[{'accounts':p.account_keys,'videos':p.discussion_keys,'evidence_ids':p.evidence_ids} for p in patterns],
-                'limitations':['Samples are not complete account histories. Absence of evidence is not evidence of absence.',
+                'limitations':['Scans cover accessible returned pages only; missing matches do not establish absence or authenticity.',
+                    'Follow-up scan targets include the bounded eligible replacement pool; reports assess admitted candidates only.',
                     'Observations cannot establish undisclosed compensation, automation, or intent.']}
