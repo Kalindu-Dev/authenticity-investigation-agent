@@ -10,7 +10,7 @@ from aia.platforms.urls import canonical_url
 COMMENT_FIELDS = 'id,snippet(authorChannelId/value,authorDisplayName,textDisplay,likeCount,publishedAt)'
 THREAD_FIELDS = ('nextPageToken,items(snippet(totalReplyCount,topLevelComment('+COMMENT_FIELDS+')),'
                  'replies/comments('+COMMENT_FIELDS+'))')
-META_FIELDS = 'items(id,snippet(title,description,publishedAt,channelTitle,channelId))'
+META_FIELDS = 'items(id,snippet(title,description,publishedAt,channelTitle,channelId),statistics/commentCount)'
 
 def timestamp(value):
     return datetime.fromisoformat(value.replace('Z','+00:00')) if value else None
@@ -35,7 +35,9 @@ class YouTube:
     def __init__(self, client):
         self.client=client
         self.search_cache={}; self.cache={}; self.failed={}; self.metadata={}; self.cursors={}
-        self.upload_cache={}
+        self.upload_cache={}; self.comment_counts={}
+        from aia.platforms.scanner import CommentScanner
+        self.scanner=CommentScanner(self)
     def hit(self, key):
         d=self.client.budget.cache_hits
         d[key]=d.get(key,0)+1
@@ -78,9 +80,12 @@ class YouTube:
         for i in ids: canonical_url(i)
         for start in range(0,len(ids),50):
             chunk=ids[start:start+50]
-            data=await self.client.get('videos',{'part':'snippet','id':','.join(chunk),'fields':META_FIELDS})
+            data=await self.client.get('videos',{'part':'snippet,statistics','id':','.join(chunk),'fields':META_FIELDS})
             for item in data['items']:
-                if item['id'] in chunk: self.metadata[item['id']]=item['snippet']
+                if item['id'] in chunk:
+                    self.metadata[item['id']]=item['snippet']
+                    count=item.get('statistics',{}).get('commentCount')
+                    if count is not None and str(count).isdigit(): self.comment_counts[item['id']]=int(count)
             for i in chunk:
                 if i not in self.metadata: self.failed[i]='Video unavailable'
     async def sample(self, identifier, limit, reply_requests):
@@ -100,13 +105,19 @@ class YouTube:
         if b.complete or len(b.comments)>=limit or (self.cursors[identifier].top_done and not self.cursors[identifier].top_pending and not self.cursors[identifier].pending and all(x["done"] for x in self.cursors[identifier].parents.values())):
             self.cache[key]=b
         return b
+    async def discussion(self, identifier):
+        if identifier not in self.metadata: await self.prefetch([identifier])
+        else: self.hit('metadata')
+        if identifier not in self.metadata: raise CollectionError('Video unavailable')
+        sn=self.metadata[identifier]
+        return Discussion(platform=Platform.YOUTUBE,native_id=identifier,title=sn['title'],description=sn.get('description','')[:30000],source_url=canonical_url(identifier),published_at=timestamp(sn.get('publishedAt')),community=sn.get('channelTitle'),channel_id=sn.get('channelId'))
+
+    async def scan(self, identifier, targets, page_cap, reply_cap, batch_pages, on_update):
+        return await self.scanner.scan(identifier,targets,page_cap,reply_cap,batch_pages,on_update)
+
     async def _sample(self, identifier, limit, reply_requests):
         if identifier not in self.cursors:
-            if identifier not in self.metadata: await self.prefetch([identifier])
-            else: self.hit('metadata')
-            if identifier not in self.metadata: raise CollectionError('Video unavailable')
-            sn=self.metadata[identifier]
-            self.cursors[identifier]=Cursor(Discussion(platform=Platform.YOUTUBE,native_id=identifier,title=sn['title'],description=sn.get('description','')[:30000],source_url=canonical_url(identifier),published_at=timestamp(sn.get('publishedAt')),community=sn.get('channelTitle'),channel_id=sn.get('channelId')))
+            self.cursors[identifier]=Cursor(await self.discussion(identifier))
         c=self.cursors[identifier]
         # Allocate room before fetching, never trim already retained top-level comments.
         top_goal=max(1,limit-limit//5) if reply_requests else limit
