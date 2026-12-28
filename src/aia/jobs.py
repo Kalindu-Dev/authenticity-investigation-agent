@@ -104,6 +104,8 @@ class Worker:
         if preview_usage:
             self.resources.collection_requests=preview_usage['collection_requests']
             self.resources.search_requests=preview_usage['search_requests']
+            self.resources.by_endpoint=dict(preview_usage.get('by_endpoint',{}))
+            self.resources.cache_hits=dict(preview_usage.get('cache_hits',{}))
         self.settings,self.demo,self.preview=settings,demo,preview_bundle
         self.journal.set('status','created')
         self.journal.set('settings',settings.model_dump(mode='json'))

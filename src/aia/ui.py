@@ -16,20 +16,22 @@ def settings_form(url):
     timeout=c3.number_input('Time allowance (seconds)',10,14400,defaults.timeout_seconds)
     ranking=st.selectbox('Automatic ranking',['score','rank'],format_func=lambda v:'Highest likes' if v=='score' else 'YouTube relevance order')
     guidance=st.text_area('Investigation instructions (optional)',max_chars=2000)
-    values={'automatic_target':target,'maximum_candidates':maximum,'timeout_seconds':timeout,'ranking':ranking,'instructions':guidance}
+    scope=st.selectbox('Video discovery scope',['original channel','all channels'],help='Original channel restricts searches and uploads to the source channel and earlier videos. All channels allows wider topical search.')
+    values={'search_scope':scope,'automatic_target':target,'maximum_candidates':maximum,'timeout_seconds':timeout,'ranking':ranking,'instructions':guidance}
     with st.expander('Advanced resource limits'):
         names={
             'initial_comments':('Initial comment sample',1,500),'initial_reply_requests':('Initial extra reply requests',0,50),
             'followup_comments':('Related video sample',1,1000),'followup_reply_requests':('Extra reply requests per related video',0,30),
             'search_limit':('Search requests',0,100),'collection_limit':('Collection requests',1,2000),
-            'searches_per_candidate':('Searches per candidate',1,12),'candidate_collection_requests':('Collection requests per candidate',1,500),'videos_per_candidate':('Videos per candidate',1,20),
-            'discovery_rounds':('Discovery rounds per candidate',1,10),'search_results':('Results per search',1,15),
+            'searches_per_candidate':('Searches per shared wave',1,12),'candidate_collection_requests':('Collection requests per shared wave',1,500),'videos_per_candidate':('Distinct videos per shared wave',1,20),
+            'discovery_rounds':('Discovery rounds per shared wave',1,10),'search_results':('Results per search',1,15),
             'min_additional_comments':('Minimum additional comments',1,20),'min_additional_videos':('Minimum additional videos',1,10),
+            'desired_additional_comments':('Desired additional comments',1,100),'desired_additional_videos':('Desired additional videos',1,20),
             'max_evidence':('Maximum stored evidence',500,30000),'max_videos':('Maximum sampled videos',1,200),
             'model_requests':('Model requests',1,500),'analysis_reserve':('Model requests reserved for analysis',0,100),
             'input_tokens':('Input token allowance',5000,5000000),'output_tokens':('Output token allowance',512,500000),
             'max_output_tokens':('Maximum output tokens per model call',256,8000),'context_chars':('Initial context character allowance',3000,60000),
-            'agent_turns':('Agent turns per discovery round',1,15),'agent_tools':('Tools per discovery round',1,30),'retries':('API retries',0,2)}
+            'retries':('API retries',0,2)}
         cols=st.columns(2)
         for i,(field,(label,low,high)) in enumerate(names.items()):
             values[field]=cols[i%2].number_input(label,low,high,getattr(defaults,field),key='cfg_'+field)
@@ -47,6 +49,9 @@ def show_report(r):
     st.write(r['stop_reason'])
     for error in r['errors']:
         st.warning(error)
+    if 'shared_discovery' in r:
+        with st.expander('Shared discovery history'):
+            st.json(r['shared_discovery'])
     tabs=st.tabs(['Individual','Collective','Coverage','Evidence','Usage'])
     with tabs[0]:
         for item in r['outcomes']:
@@ -60,7 +65,12 @@ def show_report(r):
                         st.write(finding['limitations'])
                 if item['errors']:
                     st.write(item['errors'])
-                st.json(item['discovery'],expanded=False)
+                if 'shared_discovery' in r:
+                    st.caption('Shared discovery step numbers: '+', '.join(str(i+1) for i in item['discovery']))
+                    if item.get('final_additional_comments',item['additional_comments'])!=item['additional_comments']:
+                        st.caption(f"Final shared evidence: {item['final_additional_comments']} comments across {item['final_additional_videos']} videos.")
+                else:
+                    st.json(item['discovery'],expanded=False)
     with tabs[1]:
         if r['collective']:
             st.text(r['collective']['summary'])
@@ -72,7 +82,7 @@ def show_report(r):
         st.subheader('Observed direct replies')
         st.dataframe(r.get('reply_interactions',[]),hide_index=True)
     with tabs[2]:
-        st.dataframe([{'Video':x['video']['title'],'Sampled':x['sampled'],'Complete':x['complete'],'Limitations':'; '.join(x['limitations'])} for x in r['coverage']],hide_index=True)
+        st.dataframe([{'Video':x['video']['title'],'Sampled':x['sampled'],'Top-level':x.get('top_level'),'Replies':x.get('replies'),'Complete':x['complete'],'Limitations':'; '.join(x['limitations'])} for x in r['coverage']],hide_index=True)
         st.write(r['limitations'])
     with tabs[3]:
         query=st.text_input('Filter evidence by text or ID').casefold()
@@ -103,8 +113,9 @@ def dashboard(journal,worker=None):
         metrics[0].metric('Automatic sufficient',f"{report['automatic_sufficient']} / {cfg['automatic_target']}")
         metrics[1].metric('Candidates attempted',f"{report['automatic_attempted']} / {cfg['maximum_candidates']}")
         metrics[2].metric('Replacements',report['replacements'])
-        metrics[3].metric('User selected completed',sum(x['origin']=='user' and x['status']!='in progress' for x in report['outcomes']))
+        metrics[3].metric('User selected completed',sum(x['origin']=='user' and x['status'] not in {'in progress','interrupted'} for x in report['outcomes']))
     with st.expander('Model usage and resource limits'):
+        st.caption('YouTube estimates separate search calls from other read quota units; check your Cloud project for actual quota.')
         st.json(usage,expanded=True)
     st.dataframe([{'Time':e['time'][11:19],'Agent':e['role'],'Event':e['event'],'Task':e['message'],'Target':e['target'] or '', 'Details':str(e['details'])} for e in reversed(events)],hide_index=True,height=350)
     if worker and status in {'finished','cancelled','failed'} and st.session_state.get('running_view'):
