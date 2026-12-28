@@ -18,6 +18,7 @@ from aia.platforms.http import JsonClient
 from aia.platforms.youtube import YouTube
 from aia.platforms.urls import video_id
 from aia.resources import Resources
+from aia.quota import DailyQuota
 
 
 def environment():
@@ -56,7 +57,7 @@ class Journal:
         return [{'seq':seq,**json.loads(body)} for seq,body in reversed(rows)]
 
 
-async def preview(settings,demo=False):
+async def preview(settings,demo=False,root='outputs'):
     resources=Resources(settings)
     if demo:
         source=Demo()
@@ -64,6 +65,7 @@ async def preview(settings,demo=False):
     env=environment()
     if not env['YOUTUBE_API_KEY']:
         raise ConfigurationError('Set YOUTUBE_API_KEY in .env')
+    resources.daily_quota=DailyQuota(Path(root)/'.aia_quota.sqlite3')
     async with httpx.AsyncClient(timeout=20,trust_env=False) as http:
         source=YouTube(JsonClient(http,resources,env['YOUTUBE_API_KEY']))
         async with asyncio.timeout(min(settings.timeout_seconds,120)):
@@ -98,16 +100,20 @@ class Worker:
         self.id=uuid.uuid4().hex
         self.journal=Journal(Path(root)/self.id/'investigation.sqlite3')
         self.resources=Resources(settings)
+        if not demo: self.resources.daily_quota=DailyQuota(Path(root)/'.aia_quota.sqlite3')
         self.loop=None
         self.task=None
         self.thread=None
         if preview_usage:
+            if preview_usage['collection_requests']>settings.collection_limit or preview_usage['search_requests']>settings.search_limit:
+                raise ConfigurationError('Approved investigation budget is below already-used preview requests')
             self.resources.collection_requests=preview_usage['collection_requests']
             self.resources.search_requests=preview_usage['search_requests']
             self.resources.by_endpoint=dict(preview_usage.get('by_endpoint',{}))
             self.resources.cache_hits=dict(preview_usage.get('cache_hits',{}))
         self.settings,self.demo,self.preview=settings,demo,preview_bundle
         self.journal.set('status','created')
+        if preview_usage: self.journal.set('preview_usage',preview_usage)
         self.journal.set('settings',settings.model_dump(mode='json'))
     def start(self):
         if self.thread is not None:
