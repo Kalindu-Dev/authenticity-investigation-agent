@@ -39,15 +39,6 @@ def test_demo_complete():
     assert 'Investigation report' in html_report(r)
 
 
-class Scripted(Baseline):
-    def __init__(self,success):
-        self.success=set(success)
-    async def discover(self,task):
-        if task.account.native_id in self.success:
-            await super().discover(task)
-        # Discard matches for earlier candidates by using a source that exposes only requested success.
-
-
 class FilteredDemo(Demo):
     def __init__(self,success):
         super().__init__()
@@ -61,7 +52,7 @@ class FilteredDemo(Demo):
 
 def test_replacement_and_manual_no_replacement():
     s=cfg(automatic_target=2,maximum_candidates=4,selected_accounts=('demo-a',))
-    e,r=run(s,FilteredDemo({'demo-c','demo-d'}),Scripted({'demo-c','demo-d'}))
+    e,r=run(s,FilteredDemo({'demo-c','demo-d'}))
     assert [x['key'] for x in r['outcomes']]==['youtube:demo-a','youtube:demo-b','youtube:demo-c','youtube:demo-d']
     assert r['outcomes'][0]['origin']=='user' and r['outcomes'][0]['status']=='insufficient evidence'
     assert r['automatic_attempted']==3 and r['automatic_sufficient']==2 and r['replacements']==1
@@ -69,7 +60,7 @@ def test_replacement_and_manual_no_replacement():
 
 
 def test_candidate_ceiling():
-    _,r=run(cfg(automatic_target=2,maximum_candidates=3),FilteredDemo(set()),Scripted(set()))
+    _,r=run(cfg(automatic_target=2,maximum_candidates=3),FilteredDemo(set()))
     assert r['automatic_attempted']==3 and r['automatic_sufficient']==0
     assert r['replacements']==1 and r['stop_reason']=='Maximum automatic candidates reached'
 
@@ -83,11 +74,12 @@ def test_manual_dedup():
 
 
 def test_technical_failure_does_not_replace_endlessly():
-    class Bad(Baseline):
-        async def discover(self,task):
+    class Bad(Demo):
+        async def search(self,query,limit):
             raise CollectionError('Provider unavailable')
-    _,r=run(cfg(automatic_target=2,maximum_candidates=5),backend=Bad())
-    assert r['automatic_attempted']==1 and r['outcomes'][0]['status']=='technical failure'
+    _,r=run(cfg(automatic_target=2,maximum_candidates=5),source=Bad())
+    assert r['automatic_attempted']==2 and r['replacements']==0
+    assert all(o['status']=='technical failure' for o in r['outcomes'])
 
 
 def test_evidence_validation_and_html_escape():
@@ -205,7 +197,7 @@ def test_sdk_definition_contract():
         backend=OpenAIBackend('gpt-4.1-mini','test-not-a-real-key',cfg())
         try:
             assert set(backend.agents)=={'planning','discovery','individual','collective'}
-            assert len(backend.agents['discovery'].tools)==2
+            assert len(backend.agents['discovery'].tools)==0
         finally:await backend.close()
     asyncio.run(check())
 
@@ -232,13 +224,13 @@ def test_candidate_collection_ceiling():
 
 
 def test_midrun_cancellation_preserves_initial_evidence():
-    class Slow(Baseline):
-        async def discover(self,task):
+    class Slow(Demo):
+        async def search(self,query,limit):
             await asyncio.sleep(60)
     async def check():
         s=cfg()
         r=Resources(s)
-        engine=Investigation(s,Demo(),Slow(),r)
+        engine=Investigation(s,Slow(),Baseline(),r)
         task=asyncio.create_task(engine.execute('demo-original'))
         await asyncio.sleep(0.01)
         r.cancelled.set();task.cancel()
