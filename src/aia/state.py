@@ -9,17 +9,23 @@ class EvidenceStore:
         self._bundles, self._evidence = {},{}
     def add(self, bundle):
         key = bundle.discussion.key
-        if key in self._bundles:
-            return self._bundles[key]
-        if len(self._bundles) >= self.settings.max_videos or len(self._evidence)+len(bundle.comments)>self.settings.max_evidence:
+        previous = self._bundles.get(key)
+        if previous and previous.discussion.native_id != bundle.discussion.native_id:
+            raise EvidenceError('Discussion mismatch')
+        merged = {c.key:c for c in previous.comments} if previous else {}
+        for c in bundle.comments:
+            existing = self._evidence.get(c.key)
+            if existing and existing.comment.discussion_key != key:
+                raise EvidenceError('Duplicate comment identifier across discussions')
+            validate_source_url(c.source_url,c.platform,self.synthetic)
+            merged.setdefault(c.key,c)
+        additions = [c for k,c in merged.items() if k not in self._evidence]
+        if (not previous and len(self._bundles) >= self.settings.max_videos) or len(self._evidence)+len(additions)>self.settings.max_evidence:
             raise BudgetExceeded('Evidence storage allowance exhausted')
         validate_source_url(bundle.discussion.source_url,bundle.discussion.platform,self.synthetic)
-        for comment in bundle.comments:
-            validate_source_url(comment.source_url,comment.platform,self.synthetic)
-            if comment.key in self._evidence:
-                raise EvidenceError('Duplicate comment identifier across discussions')
+        bundle = bundle.model_copy(update={'comments':tuple(merged.values())})
         self._bundles[key] = bundle
-        self._evidence.update({c.key:EvidenceRecord(evidence_id=c.key,comment=c,collected_at=bundle.collected_at) for c in bundle.comments})
+        self._evidence.update({c.key:EvidenceRecord(evidence_id=c.key,comment=c,collected_at=bundle.collected_at) for c in additions})
         return bundle
     def evidence(self, evidence_id):
         if evidence_id not in self._evidence:

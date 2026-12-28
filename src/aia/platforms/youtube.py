@@ -1,171 +1,182 @@
-"""Bounded discussion sampling with embedded replies, page caching, and coverage."""
+"""Bounded, resumable video sampling; request pages are reused within a job."""
 from datetime import datetime
 from urllib.parse import quote
+from dataclasses import dataclass, field
+from collections import deque
 from aia.errors import BudgetExceeded, CollectionError
 from aia.models import Account, Comment, Discussion, DiscussionBundle, Platform
 from aia.platforms.urls import canonical_url
 
-
 COMMENT_FIELDS = 'id,snippet(authorChannelId/value,authorDisplayName,textDisplay,likeCount,publishedAt)'
 THREAD_FIELDS = ('nextPageToken,items(snippet(totalReplyCount,topLevelComment('+COMMENT_FIELDS+')),'
                  'replies/comments('+COMMENT_FIELDS+'))')
-
+META_FIELDS = 'items(id,snippet(title,description,publishedAt,channelTitle,channelId))'
 
 def timestamp(value):
     return datetime.fromisoformat(value.replace('Z','+00:00')) if value else None
 
+@dataclass
+class Cursor:
+    discussion: Discussion
+    comments: list = field(default_factory=list)
+    seen: set = field(default_factory=set)
+    pending: deque = field(default_factory=deque)
+    top_pending: deque = field(default_factory=deque)
+    parents: dict = field(default_factory=dict)
+    token: str | None = None
+    tokens: set = field(default_factory=set)
+    top_done: bool = False
+    reply_pages: int = 0
+    limitations: set = field(default_factory=set)
+    top_count: int = 0
 
 class YouTube:
     synthetic = False
     def __init__(self, client):
-        self.client = client
-        self.search_cache = {}
-        self.cache = {}
-        self.failed = {}
-
-    async def search(self, query, limit):
-        query = ' '.join(query.split())[:250]
-        if not query:
-            raise CollectionError('Empty topic query')
-        key = (query.casefold(),limit)
-        if key not in self.search_cache:
-            data = await self.client.get('search',{'part':'snippet','type':'video','q':query,
-                'maxResults':limit,'fields':'items(id/videoId,snippet/title,snippet/description)'})
-            try:
-                result = []
-                for item in data['items']:
-                    identifier = item['id']['videoId']
-                    canonical_url(identifier)
-                    result.append({'id':identifier,'title':item['snippet']['title'][:200],
-                                   'description':item['snippet'].get('description','')[:300]})
-                self.search_cache[key] = result
-            except (KeyError,TypeError,ValueError):
-                raise CollectionError('Unexpected search response') from None
-        return self.search_cache[key]
-
-    async def sample(self, identifier, limit, reply_requests):
-        key = (identifier,limit,reply_requests)
-        if key in self.cache:
-            return self.cache[key]
-        if key in self.failed:
-            raise CollectionError(self.failed[key])
+        self.client=client
+        self.search_cache={}; self.cache={}; self.failed={}; self.metadata={}; self.cursors={}
+        self.upload_cache={}
+    def hit(self, key):
+        d=self.client.budget.cache_hits
+        d[key]=d.get(key,0)+1
+    async def search(self, query, limit, *, channel_id=None, order='relevance', published_before=None):
+        query=' '.join(query.split())[:250]
+        if not query: raise CollectionError('Empty topic query')
+        key=(query.casefold(),limit,channel_id,order,published_before)
+        if key in self.search_cache:
+            self.hit('search'); return self.search_cache[key]
+        params={'part':'snippet','type':'video','q':query,'maxResults':limit,'order':order,
+                'fields':'items(id/videoId,snippet(title,description,channelId,publishedAt))'}
+        if channel_id: params['channelId']=channel_id
+        if published_before: params['publishedBefore']=published_before
+        data=await self.client.get('search',params)
         try:
-            bundle = await self._sample(identifier,limit,reply_requests)
+            result=[]
+            for item in data['items']:
+                identifier=item['id']['videoId']; canonical_url(identifier); sn=item['snippet']
+                if channel_id and sn.get('channelId')!=channel_id: continue
+                result.append({'id':identifier,'title':sn['title'][:200],'description':sn.get('description','')[:300]})
+            self.search_cache[key]=result
+            return result
+        except (KeyError,TypeError,ValueError): raise CollectionError('Unexpected search response') from None
+    async def uploads(self, channel_id, limit):
+        key=(channel_id,limit)
+        if key in self.upload_cache:
+            self.hit('uploads'); return self.upload_cache[key]
+        data=await self.client.get('channels',{'part':'contentDetails','id':channel_id,'fields':'items(contentDetails/relatedPlaylists/uploads)'})
+        try: playlist=data['items'][0]['contentDetails']['relatedPlaylists']['uploads']
+        except (KeyError,IndexError,TypeError): raise CollectionError('Uploads playlist unavailable') from None
+        data=await self.client.get('playlistItems',{'part':'snippet','playlistId':playlist,'maxResults':min(50,limit),'fields':'items(snippet(title,resourceId/videoId))'})
+        result=[]
+        for item in data.get('items',[]):
+            sn=item['snippet']; vid=sn['resourceId']['videoId']; canonical_url(vid)
+            result.append({'id':vid,'title':sn['title'][:200],'description':''})
+        self.upload_cache[key]=result
+        return result
+    async def prefetch(self, identifiers):
+        ids=list(dict.fromkeys(i for i in identifiers if i not in self.metadata and i not in self.failed))
+        for i in ids: canonical_url(i)
+        for start in range(0,len(ids),50):
+            chunk=ids[start:start+50]
+            data=await self.client.get('videos',{'part':'snippet','id':','.join(chunk),'fields':META_FIELDS})
+            for item in data['items']:
+                if item['id'] in chunk: self.metadata[item['id']]=item['snippet']
+            for i in chunk:
+                if i not in self.metadata: self.failed[i]='Video unavailable'
+    async def sample(self, identifier, limit, reply_requests):
+        key=(identifier,limit,reply_requests)
+        if key in self.cache:
+            self.hit('sample'); return self.cache[key]
+        if identifier in self.failed: raise CollectionError(self.failed[identifier])
+        try:
+            b=await self._sample(identifier,limit,reply_requests)
         except CollectionError as exc:
-            self.failed[key] = str(exc)
+            if identifier not in self.cursors or not self.cursors[identifier].comments:
+                self.failed[identifier]=str(exc)
             raise
         except (KeyError,TypeError,ValueError,IndexError,AttributeError):
-            self.failed[key] = 'Unexpected YouTube response format'
-            raise CollectionError(self.failed[key]) from None
-        self.cache[key] = bundle
-        return bundle
-
+            self.failed[identifier]='Unexpected YouTube response format'
+            raise CollectionError(self.failed[identifier]) from None
+        if b.complete or len(b.comments)>=limit or (self.cursors[identifier].top_done and not self.cursors[identifier].top_pending and not self.cursors[identifier].pending and all(x["done"] for x in self.cursors[identifier].parents.values())):
+            self.cache[key]=b
+        return b
     async def _sample(self, identifier, limit, reply_requests):
-        url = canonical_url(identifier)
-        meta = await self.client.get('videos',{'part':'snippet','id':identifier,
-            'fields':'items(id,snippet(title,description,publishedAt,channelTitle))'})
-        items = meta['items']
-        if not items or items[0]['id'] != identifier:
-            raise CollectionError('Video unavailable')
-        snippet = items[0]['snippet']
-        discussion = Discussion(platform=Platform.YOUTUBE,native_id=identifier,title=snippet['title'],
-            description=snippet.get('description','')[:30000],source_url=url,
-            published_at=timestamp(snippet.get('publishedAt')),community=snippet.get('channelTitle'))
-        comments, seen, limitations = [],set(),set()
-        parents = []
-        token, tokens = None,set()
-        # Top-level comments get priority; embedded replies are collected afterwards.
-        while len(comments) < limit:
-            params = {'part':'snippet,replies','videoId':identifier,'order':'relevance',
-                      'textFormat':'plainText','maxResults':min(100,limit-len(comments)),
-                      'fields':THREAD_FIELDS}
-            if token:
-                params['pageToken'] = token
-            try:
-                page = await self.client.get('commentThreads',params)
-            except (BudgetExceeded,CollectionError):
-                if not comments:
-                    raise
-                limitations.add('Further comment pages unavailable')
-                break
-            for thread in page['items']:
-                top = thread['snippet']['topLevelComment']
-                if len(comments) >= limit:
-                    limitations.add('Top-level sample capped')
-                    break
-                self._append(top,identifier,None,comments,seen,limitations)
-                embedded = thread.get('replies',{}).get('comments',[])
-                parents.append((top['id'],embedded,thread['snippet'].get('totalReplyCount',0)))
-            token = page.get('nextPageToken')
-            if not token:
-                break
-            if token in tokens:
-                limitations.add('Repeated page token')
-                break
-            tokens.add(token)
-        if token:
-            limitations.add('Further top-level pages may exist')
-        # Reserve a fraction of sample capacity for replies by trimming only if necessary.
-        if any(total for _,_,total in parents) and len(comments) >= limit and limit >= 5:
-            keep = max(1,limit - max(1,limit//5))
-            comments = comments[:keep]
-            seen = {c.native_id for c in comments}
-            limitations.add('Top-level sample capped to allow replies')
-        for parent, embedded, total in parents:
-            if parent not in seen:
-                continue
-            for item in embedded:
-                if len(comments) >= limit:
-                    limitations.add('Reply sample capped')
-                    break
-                self._append(item,identifier,parent,comments,seen,limitations)
-            if total <= len({x['id'] for x in embedded}):
-                continue
-            token, tokens = None,set()
-            while reply_requests and len(comments) < limit:
-                reply_requests -= 1
-                params = {'part':'snippet','parentId':parent,'textFormat':'plainText',
-                          'maxResults':100,'fields':'nextPageToken,items('+COMMENT_FIELDS+')'}
-                if token:
-                    params['pageToken'] = token
-                try:
-                    page = await self.client.get('comments',params)
-                except (BudgetExceeded,CollectionError):
-                    limitations.add('Further reply pages unavailable')
-                    break
+        if identifier not in self.cursors:
+            if identifier not in self.metadata: await self.prefetch([identifier])
+            else: self.hit('metadata')
+            if identifier not in self.metadata: raise CollectionError('Video unavailable')
+            sn=self.metadata[identifier]
+            self.cursors[identifier]=Cursor(Discussion(platform=Platform.YOUTUBE,native_id=identifier,title=sn['title'],description=sn.get('description','')[:30000],source_url=canonical_url(identifier),published_at=timestamp(sn.get('publishedAt')),community=sn.get('channelTitle'),channel_id=sn.get('channelId')))
+        c=self.cursors[identifier]
+        # Allocate room before fetching, never trim already retained top-level comments.
+        top_goal=max(1,limit-limit//5) if reply_requests else limit
+        temporary=set()
+        async def top_until(goal):
+            while c.top_count<goal and len(c.comments)<limit:
+                if not c.top_pending:
+                    if c.top_done: break
+                    # A full page is cheaper than several small ones. Retain unused
+                    # threads in the job-local cursor for the next extension.
+                    params={'part':'snippet,replies','videoId':identifier,'order':'relevance','textFormat':'plainText','maxResults':100,'fields':THREAD_FIELDS}
+                    if c.token: params['pageToken']=c.token
+                    try: page=await self.client.get('commentThreads',params)
+                    except (BudgetExceeded,CollectionError) as exc:
+                        if not c.comments: raise
+                        temporary.add(str(exc)); return
+                    c.top_pending.extend(page['items'])
+                    c.token=page.get('nextPageToken')
+                    if not c.token: c.top_done=True
+                    elif c.token in c.tokens:
+                        c.top_done=True; c.limitations.add('Repeated page token')
+                    else: c.tokens.add(c.token)
+                    if not c.top_pending: continue
+                thread=c.top_pending.popleft()
+                top=thread['snippet']['topLevelComment']; parent=top['id']
+                if parent in c.parents: continue
+                c.top_count+=1
+                self._append(top,identifier,None,c.comments,c.seen,c.limitations)
+                embedded=thread.get('replies',{}).get('comments',[])
+                total=thread['snippet'].get('totalReplyCount',0)
+                ids={x['id'] for x in embedded}
+                c.parents[parent]={'total':total,'ids':ids,'token':None,'tokens':set(),'done':total<=len(ids)}
+                c.pending.extend((parent,x) for x in embedded)
+        def drain():
+            while c.pending and len(c.comments)<limit:
+                parent,item=c.pending.popleft()
+                self._append(item,identifier,parent,c.comments,c.seen,c.limitations)
+        await top_until(top_goal)
+        drain()
+        for parent, state in c.parents.items():
+            while not state['done'] and c.reply_pages<reply_requests and len(c.comments)<limit:
+                params={'part':'snippet','parentId':parent,'textFormat':'plainText','maxResults':100,'fields':'nextPageToken,items('+COMMENT_FIELDS+')'}
+                if state['token']: params['pageToken']=state['token']
+                c.reply_pages+=1
+                try: page=await self.client.get('comments',params)
+                except (BudgetExceeded,CollectionError) as exc:
+                    temporary.add(str(exc)); break
                 for item in page['items']:
-                    if len(comments) >= limit:
-                        limitations.add('Reply sample capped')
-                        break
-                    self._append(item,identifier,parent,comments,seen,limitations)
-                token = page.get('nextPageToken')
-                if not token or token in tokens:
-                    if token:
-                        limitations.add('Repeated reply page token')
-                    break
-                tokens.add(token)
-            if sum(c.parent_id == parent for c in comments) < total:
-                limitations.add('Some replies not sampled')
-        return DiscussionBundle(discussion=discussion,comments=tuple(comments),
-            complete=not limitations,limitations=tuple(sorted(limitations)))
-
+                    state['ids'].add(item['id']); c.pending.append((parent,item))
+                drain(); state['token']=page.get('nextPageToken')
+                if not state['token']:
+                    state['done']=True
+                    if len(state['ids'])<state['total']: c.limitations.add('Reply count changed or replies unavailable')
+                elif state['token'] in state['tokens']:
+                    state['done']=True; c.limitations.add('Repeated reply page token')
+                else: state['tokens'].add(state['token'])
+        if len(c.comments)<limit and not temporary:
+            await top_until(c.top_count+limit-len(c.comments)); drain()
+        limits=c.limitations|temporary
+        if not c.top_done or c.top_pending: limits.add('Further top-level threads may exist')
+        if c.pending or any(not p['done'] for p in c.parents.values()): limits.add('Some replies not sampled')
+        if len(c.comments)>limit: limits.add("Sample capped")
+        return DiscussionBundle(discussion=c.discussion,comments=tuple(c.comments[:limit]),complete=not limits,limitations=tuple(sorted(limits)))
     @staticmethod
     def _append(item, video, parent, comments, seen, limitations):
-        if item['id'] in seen:
-            return
-        snippet = item['snippet']
-        text = snippet.get('textDisplay','')
-        if not text.strip():
-            limitations.add('Empty YouTube comments omitted')
-            return
-        author_id = (snippet.get('authorChannelId') or {}).get('value')
-        author = Account(platform=Platform.YOUTUBE,native_id=author_id,
-            display_name=snippet.get('authorDisplayName') or 'Unknown') if author_id else None
-        if not author:
-            limitations.add('Some comments lack stable author IDs')
-        comment = Comment(platform=Platform.YOUTUBE,native_id=item['id'],discussion_id=video,
-            author=author,text=text[:30000],parent_id=parent,rank=len(comments),score=snippet.get('likeCount'),
-            source_url=canonical_url(video)+'&lc='+quote(item['id'],safe=''),
-            published_at=timestamp(snippet.get('publishedAt')))
-        comments.append(comment)
+        if item['id'] in seen: return
+        snippet=item['snippet']; text=snippet.get('textDisplay','')
+        if not text.strip(): limitations.add('Empty YouTube comments omitted'); return
+        author_id=(snippet.get('authorChannelId') or {}).get('value')
+        author=Account(platform=Platform.YOUTUBE,native_id=author_id,display_name=snippet.get('authorDisplayName') or 'Unknown') if author_id else None
+        if not author: limitations.add('Some comments lack stable author IDs')
+        comments.append(Comment(platform=Platform.YOUTUBE,native_id=item['id'],discussion_id=video,author=author,text=text[:30000],parent_id=parent,rank=len(comments),score=snippet.get('likeCount'),source_url=canonical_url(video)+'&lc='+quote(item['id'],safe=''),published_at=timestamp(snippet.get('publishedAt'))))
         seen.add(item['id'])

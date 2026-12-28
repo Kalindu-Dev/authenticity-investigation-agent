@@ -98,6 +98,7 @@ class Discussion(Record):
     source_url: str = Field(max_length=2000)
     published_at: datetime | None = None
     community: str | None = Field(default=None, max_length=500)
+    channel_id: NativeID | None = None
 
     @property
     def key(self) -> str:
