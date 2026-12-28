@@ -19,8 +19,12 @@ class Resources:
     unknown_model_requests: int = 0
     tool_calls: int = 0
     by_agent: dict = field(default_factory=dict)
+    by_endpoint: dict = field(default_factory=dict)
+    cache_hits: dict = field(default_factory=dict)
     candidate_collection_end: int | None = None
     discovery_model_blocked: bool = False
+    provider_search_blocked: bool = False
+    provider_collection_blocked: bool = False
     pending: tuple[str, int, int] | None = None
 
     def check(self):
@@ -29,8 +33,10 @@ class Resources:
         if monotonic() - self.started >= self.settings.timeout_seconds:
             raise BudgetExceeded('Investigation time budget exhausted')
 
-    def reserve_api(self, search: bool):
+    def reserve_api(self, search: bool, endpoint: str | None = None):
         self.check()
+        if (search and self.provider_search_blocked) or (not search and self.provider_collection_blocked):
+            raise BudgetExceeded('YouTube provider quota exhausted for this request category')
         key = 'search_requests' if search else 'collection_requests'
         limit = self.settings.search_limit if search else self.settings.collection_limit
         if not search and self.candidate_collection_end is not None and self.collection_requests >= self.candidate_collection_end:
@@ -38,6 +44,8 @@ class Resources:
         if getattr(self, key) >= limit:
             raise BudgetExceeded(f'{key} budget exhausted')
         setattr(self, key, getattr(self, key) + 1)
+        if endpoint:
+            self.by_endpoint[endpoint] = self.by_endpoint.get(endpoint, 0) + 1
 
     def cost(self, inputs=None, outputs=None):
         s = self.settings
@@ -88,4 +96,7 @@ class Resources:
                 'output_tokens':self.output_tokens,'unknown_model_requests':self.unknown_model_requests,
                 'tool_calls':self.tool_calls,'estimated_cost_usd':self.cost(),
                 'elapsed_seconds':round(monotonic()-self.started,2),
-                'by_agent':{k:dict(v) for k,v in self.by_agent.items()}}
+                'by_agent':{k:dict(v) for k,v in self.by_agent.items()},
+                'by_endpoint':dict(self.by_endpoint),'cache_hits':dict(self.cache_hits),
+                'estimated_youtube_quota':{'search_calls':self.search_requests,'other_read_units':self.collection_requests},
+                'provider_search_blocked':self.provider_search_blocked,'provider_collection_blocked':self.provider_collection_blocked}
