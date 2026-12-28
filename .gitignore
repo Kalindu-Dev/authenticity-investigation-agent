@@ -14,3 +14,4 @@ scope/
 *.log
 build/
 dist/
+desktop.ini
