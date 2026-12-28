@@ -1,29 +1,22 @@
-# Verification — v0.3.0
+# v0.3.1 verification
 
-Checks executed in the supplied build environment using Python 3.13, the existing pydantic/httpx/Jinja2/python-dotenv/pytest installation, and mocked or fictional sources.
+Base: the supplied AIA-v0.3.0 release archive. Before modification the suite reported 28 passed, 2 skipped. The supplied v0.3.0 live HTML/JSON were inspected and the aggregate results independently recomputed from JSON. No live provider requests were made in this environment.
 
-- `python -m compileall -q src tests app.py` passed.
-- `python -m pytest -q`: 28 passed, 2 skipped. Skipped tests are the Agents SDK definition and Streamlit import. Installing the pinned SDK/Streamlit dependencies was attempted; the package index available to the build environment did not provide the SDK. No paid API calls were made. Browser rendering, actual SDK execution and live provider pagination remain unverified.
-- `python -m aia demo --output /tmp/aia-demo3` ran end-to-end and generated JSON and HTML reports with five sufficient automatic candidates, no recorded errors, five completed offline individual assessments and a collective assessment.
-- Regression coverage includes candidate caps/replacement, manual dedup, provider and cancellation failures, URL/quotation validation, resource enforcement, progressive page buffering, batch metadata and channel filters, empty comments, embedded/reply deduplication, cache reuse, sanitized provider reasons and quota blocking, repair of the earlier invalid confidence combination, and shared-query deduplication.
+## Test results
 
-## Controlled comparison
+- `python -m pytest -q`: 42 passed, 2 skipped (14 new tests, all previous offline tests retained).
+- SDK definition and Streamlit import tests skipped because `openai-agents` and `streamlit` were not installed. Attempted package installation failed because the build environment had no available package distribution. Live SDK compatibility and browser rendering remain unverified.
+- `python -m compileall -q src tests app.py` and the offline CLI demo passed using the source path.
+- Small fixture benchmark: 16/16 expected matches (100% fictional recall and precision), five completed individual assessments and one collective assessment using the deterministic offline backend.
+- Deep scanner benchmark (`python -m aia.benchmark --scanner`): a mocked 2,000 top-level comments and two replies; four known target comments; the 150-comment baseline found zero matches in three logical collection requests. Streaming examined 2,002 unique comments, recovered four matches with no false author matches, retained five records including one parent, and used 22 logical collection requests (one metadata request, 20 thread pages, one extra reply page). No actual network or model requests. It deliberately consumes more read requests to achieve greater coverage. This is a controlled fixture, not a prediction of real recall.
 
-The unmodified v0.2 ZIP and v0.3 both ran the same bundled fictional dataset with their default settings. Neither uses an actual API or model. The v0.3 desired depth is 3 additional comments across 2 videos, while minimum eligibility remains 1/1.
+New tests exercise deep matching, stable IDs rather than display names, deduplication, cursor resumption, independent top/reply limits, repeated page tokens, reply budget preflight, late candidate requalification after the admission ceiling, coverage-limited outcomes, full-text context packing, profiles/warnings, partial storage retention, channel-scope exclusions, missing author IDs and unresolved model usage safeguards. Existing tests cover cancellation, validation repair, provider quota handling, HTML escaping, offline orchestration and selection.
 
-| Metric | v0.2 | v0.3 |
-|---|---:|---:|
-| Logical discovery operations (reported tool_calls) | 15 | 7 |
-| Additional matching evidence records | 16 | 16 |
-| Sufficient automatic candidates | 5 | 5 |
-| Completed individual / collective assessments | 5 / 1 | 5 / 1 |
-| Sampled comments | 26 | 26 |
-| Actual provider/model calls | 0 | 0 |
+## Local acceptance checklist
 
-The v0.3 `python -m aia.benchmark` check recovered 16 of 16 known fixture matches (100% record-level recall and precision for this tiny fixture). This measures record retrieval, not semantic or authenticity accuracy. The reduction in logical operations is 8/15, approximately 53%; it is not an observed live token or API saving. The fixture cannot validate real discovery, false positives, or the model's reasoning. Broader controlled cases and a small live repeat are still necessary.
+1. Install/reinstall editable project in existing virtual environment and run the full test suite. SDK and UI integration imports should not be skipped on a correctly provisioned local environment.
+2. Run both benchmarks and the fictional demo. Verify that reports and saved journal activity render; check profile switching and resolved channel scope.
+3. Run one live investigation using the same URL, original sample 120, model, original instructions and five manual selections if available; choose Balanced with automatic target 10/max 15 and original-channel scope. Confirm page progress and coverage reporting. Review expected higher possible YouTube read usage and model usage before starting.
+4. Compare examined comments, retained evidence, eligible/sufficient counts, successful assessments, unknown usage, API attempts and unscanned videos. Assess interpretations manually; there is no real-world ground-truth authenticity label or guaranteed retrieval recall.
 
-## Acceptance checklist
-
-1. Install in a new environment, run the full suite and the fictional Streamlit workflow. Confirm that previews, activity, cancellation, saved report and download links work.
-2. Use your configured model and a small live run. Verify scope, page coverage, request/usage counters, error details and exact evidence links. If the SDK or browser tests fail, share the trace before larger runs.
-3. Compare with `docs/live-baseline.md` and the report benchmark. Adjust desired depth and per-wave allowance independently of the global caps. A lower request count is not improvement if useful evidence coverage drops.
+Remaining limitations: sequential provider operations; bounded reply scans; mutable public comment pages; no automatic resume across crashes; approximate model token/cost preflight; no analytical chunk-and-synthesize pipeline if the configured context still cannot fit all evidence. Real API behavior, live model compatibility, browser rendering and optimal defaults require acceptance testing. No source files are deleted; dependencies and credentials are unchanged. Report schema advances to 4; historical files remain unchanged and readable.
