@@ -1,6 +1,7 @@
 """Specialized task contexts, bounded tool results and an offline baseline."""
 from __future__ import annotations
 import json
+from collections import deque
 from aia.models import (Record, AccountAssessment, CollectiveAssessment, CollectiveFinding,
     Finding, Citation, Confidence, ReviewLevel, Signal)
 from aia.analysis.patterns import participation_patterns, repeated_statements
@@ -9,29 +10,43 @@ class Plan(Record):
     topics: list[str]
     queries: list[str]
 
+class DiscoveryStrategy(Plan):
+    priority_video_ids: list[str]
+    rationale: str
+
+
 def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(',',':'))
 
 
 def records_packet(records, char_limit):
+    """Fit whole records, interleaved by account/video; do not silently trim text."""
     rows, visible = [], set()
-    # Round-robin over videos preserves cross-discussion coverage.
     groups = {}
     for r in records:
-        groups.setdefault(r.comment.discussion_key, []).append(r)
-    while any(groups.values()):
-        for group in groups.values():
-            if not group:
-                continue
-            r = group.pop(0)
-            c = r.comment
-            row = {'id':r.evidence_id,'video':c.discussion_id,'account':c.account_key,
-                   'text':c.text[:1000],'parent':c.parent_id,'time':c.published_at.isoformat() if c.published_at else None}
-            if len(compact(rows+[row])) > char_limit:
-                return rows, visible
-            rows.append(row)
-            visible.add(r.evidence_id)
+        groups.setdefault((r.comment.account_key,r.comment.discussion_key), deque()).append(r)
+    used=2
+    active=deque(groups.values())
+    while active:
+        group=active.popleft()
+        r=group.popleft(); c=r.comment
+        if group: active.append(group)
+        row={'id':r.evidence_id,'video':c.discussion_id,'account':c.account_key,
+             'text':c.text,'parent':c.parent_id,'likes':c.score,
+             'time':c.published_at.isoformat() if c.published_at else None}
+        size=len(compact(row))+(1 if rows else 0)
+        if used+size>char_limit: continue
+        rows.append(row); visible.add(r.evidence_id); used+=size
     return rows, visible
+
+
+def fit_evidence(payload, records, char_limit):
+    """Preserve available context, and explicitly disclose any omitted evidence records."""
+    packet=dict(payload,evidence=[],evidence_scope={'available':len(records),'included':0,'omitted':len(records)})
+    rows, visible=records_packet(records,max(0,char_limit-len(compact(packet))-128))
+    packet['evidence']=rows
+    packet['evidence_scope']={'available':len(records),'included':len(rows),'omitted':len(records)-len(rows)}
+    return packet,visible
 
 
 class Baseline:
