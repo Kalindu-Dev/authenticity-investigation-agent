@@ -1,0 +1,91 @@
+"""Serial execution budgets, tracked independently from provider billing."""
+from dataclasses import dataclass, field
+from time import monotonic
+from threading import Event
+from aia.config import Settings
+from aia.errors import BudgetExceeded
+
+
+@dataclass
+class Resources:
+    settings: Settings
+    cancelled: Event = field(default_factory=Event)
+    started: float = field(default_factory=monotonic)
+    search_requests: int = 0
+    collection_requests: int = 0
+    model_requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    unknown_model_requests: int = 0
+    tool_calls: int = 0
+    by_agent: dict = field(default_factory=dict)
+    candidate_collection_end: int | None = None
+    discovery_model_blocked: bool = False
+    pending: tuple[str, int, int] | None = None
+
+    def check(self):
+        if self.cancelled.is_set():
+            raise BudgetExceeded('Investigation cancelled')
+        if monotonic() - self.started >= self.settings.timeout_seconds:
+            raise BudgetExceeded('Investigation time budget exhausted')
+
+    def reserve_api(self, search: bool):
+        self.check()
+        key = 'search_requests' if search else 'collection_requests'
+        limit = self.settings.search_limit if search else self.settings.collection_limit
+        if not search and self.candidate_collection_end is not None and self.collection_requests >= self.candidate_collection_end:
+            raise BudgetExceeded('Candidate collection allowance exhausted')
+        if getattr(self, key) >= limit:
+            raise BudgetExceeded(f'{key} budget exhausted')
+        setattr(self, key, getattr(self, key) + 1)
+
+    def cost(self, inputs=None, outputs=None):
+        s = self.settings
+        if s.input_price is None or s.output_price is None:
+            return None
+        return ((self.input_tokens if inputs is None else inputs) * s.input_price +
+                (self.output_tokens if outputs is None else outputs) * s.output_price) / 1e6
+
+    def reserve_model(self, role: str, estimated_input: int):
+        self.check()
+        s = self.settings
+        if self.pending or self.unknown_model_requests:
+            raise BudgetExceeded('Model usage is unresolved; no further model calls allowed')
+        ceiling = s.model_requests - (s.analysis_reserve if role in {'planning','discovery'} else 0)
+        output = s.max_output_tokens
+        if (self.model_requests >= ceiling or self.input_tokens + estimated_input > s.input_tokens or
+                self.output_tokens + output > s.output_tokens):
+            if role in {'planning','discovery'}:
+                self.discovery_model_blocked = True
+            raise BudgetExceeded('Model request or token allowance exhausted')
+        cost = self.cost(self.input_tokens + estimated_input, self.output_tokens + output)
+        if s.spending_limit is not None and cost > s.spending_limit:
+            if role in {'planning','discovery'}:
+                self.discovery_model_blocked = True
+            raise BudgetExceeded('Estimated spending allowance exhausted')
+        self.model_requests += 1
+        self.pending = (role, estimated_input, output)
+        self.by_agent.setdefault(role, {'requests':0,'input_tokens':0,'output_tokens':0})['requests'] += 1
+
+    def settle_model(self, inputs: int, outputs: int):
+        if not self.pending:
+            raise RuntimeError('No pending model request')
+        role, _, _ = self.pending
+        self.pending = None
+        self.input_tokens += inputs
+        self.output_tokens += outputs
+        self.by_agent[role]['input_tokens'] += inputs
+        self.by_agent[role]['output_tokens'] += outputs
+
+    def abandon_model(self):
+        if self.pending:
+            self.pending = None
+            self.unknown_model_requests += 1
+
+    def snapshot(self):
+        return {'search_requests':self.search_requests,'collection_requests':self.collection_requests,
+                'model_requests':self.model_requests,'input_tokens':self.input_tokens,
+                'output_tokens':self.output_tokens,'unknown_model_requests':self.unknown_model_requests,
+                'tool_calls':self.tool_calls,'estimated_cost_usd':self.cost(),
+                'elapsed_seconds':round(monotonic()-self.started,2),
+                'by_agent':{k:dict(v) for k,v in self.by_agent.items()}}
