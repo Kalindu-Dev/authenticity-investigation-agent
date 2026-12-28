@@ -18,6 +18,11 @@ class ScanCursor:
     top_exhausted: bool = False
     top_pages: int = 0
     reply_pages: int = 0
+    top_level_matches: int = 0
+    embedded_reply_matches: int = 0
+    extra_reply_matches: int = 0
+    reply_successful_pages: int = 0
+    reply_threads_deferred: int = 0
     reply_queue: deque = field(default_factory=deque)
     missing_replies: int = 0
     missing_author_ids: int = 0
@@ -37,6 +42,11 @@ class ScanCursor:
                 'examined':len(self.seen_top)+len(self.seen_replies), 'retained':len(self.retained),
                 'matching_comments':sum(c.account_key in self.targets for c in self.retained.values()),
                 'top_level_pages':self.top_pages, 'reply_pages':self.reply_pages,
+                'top_level_matches':self.top_level_matches,'embedded_reply_matches':self.embedded_reply_matches,
+                'extra_reply_matches':self.extra_reply_matches,'reply_successful_pages':self.reply_successful_pages,
+                'reply_threads_deferred':self.reply_threads_deferred,
+                'top_level_continuable':not self.top_exhausted and not self.top_failed and self.top_pages<page_cap,
+                'reply_continuable':bool(self.reply_queue) and self.reply_pages<reply_cap,
                 'top_level_exhausted':self.top_exhausted, 'unexamined_replies_in_seen_threads':self.missing_replies,
                 'missing_author_ids':self.missing_author_ids, 'reported_video_comment_count':self.reported_count,
                 'can_continue':(not self.top_exhausted and not self.top_failed and self.top_pages<page_cap) or (bool(self.reply_queue) and self.reply_pages<reply_cap),
@@ -74,6 +84,27 @@ class CommentScanner:
         self.retain(c,item,parent)
         return True
 
+    @staticmethod
+    def reply_priority(state):
+        # Continuations first (avoid wasting a partial fetch), then known target
+        # participation, then potential page coverage. Not a suspicion score.
+        return (bool(state['token']),state.get('has_match',False),min(100,state['missing']))
+
+    def queue_reply(self,c,top,missing,has_match,reply_cap):
+        remaining=reply_cap-c.reply_pages
+        if remaining<=0: return
+        # Keep only a bounded set of parent bodies. Count skipped reply coverage.
+        capacity=min(32,max(1,remaining*2))
+        candidate={'top':top,'missing':missing,'token':None,'tokens':set(),'has_match':has_match}
+        if len(c.reply_queue)<capacity:
+            c.reply_queue.append(candidate)
+        else:
+            worst=min(c.reply_queue,key=self.reply_priority)
+            if self.reply_priority(candidate)>self.reply_priority(worst):
+                c.reply_queue.remove(worst)
+                c.reply_queue.append(candidate)
+            c.reply_threads_deferred+=1
+
     async def scan(self,identifier,targets,page_cap,reply_cap,batch_pages,on_update):
         from aia.platforms.youtube import COMMENT_FIELDS, THREAD_FIELDS
         source=self.source
@@ -102,16 +133,21 @@ class CommentScanner:
                 for thread in page['items']:
                     top=thread['snippet']['topLevelComment']; parent=top['id']
                     if not self.examine(c,top): continue
+                    top_match=top['id'] in c.retained
+                    c.top_level_matches+=int(top_match)
+                    has_match=top_match
                     embedded=thread.get('replies',{}).get('comments',[])
                     for reply in embedded:
-                        self.examine(c,reply,parent)
-                        if reply['id'] in c.retained: self.retain(c,top,context=True)
+                        fresh=self.examine(c,reply,parent)
+                        if reply['id'] in c.retained:
+                            if fresh: c.embedded_reply_matches+=1
+                            has_match=True
+                            self.retain(c,top,context=True)
                     ids={x['id'] for x in embedded}
                     missing=max(0,thread['snippet'].get('totalReplyCount',0)-len(ids))
                     c.missing_replies+=missing
                     # Keep parent bodies only for the bounded set of threads eligible for extra reply requests.
-                    if missing and len(c.reply_queue)<max(0,reply_cap-c.reply_pages):
-                        c.reply_queue.append({'top':top,'missing':missing,'token':None,'tokens':set()})
+                    if missing: self.queue_reply(c,top,missing,has_match,reply_cap)
                 c.token=page.get('nextPageToken')
                 if not c.token: c.top_exhausted=True
                 elif c.token in c.tokens:
@@ -124,7 +160,9 @@ class CommentScanner:
         # At most one extra reply page per visit while top-level scanning is ongoing.
         allowance=reply_cap-c.reply_pages if c.top_exhausted or c.top_failed or c.top_pages>=page_cap else min(1,reply_cap-c.reply_pages)
         for _ in range(max(0,allowance)):
-            if not c.reply_queue: break
+            if not c.reply_queue or not source.client.budget.allow_extra_replies(): break
+            state=max(c.reply_queue,key=self.reply_priority)
+            c.reply_queue.remove(state); c.reply_queue.appendleft(state)
             state=c.reply_queue[0]; top=state['top']; parent=top['id']
             params={'part':'snippet','parentId':parent,'textFormat':'plainText','maxResults':100,'fields':'nextPageToken,items('+COMMENT_FIELDS+')'}
             if state['token']: params['pageToken']=state['token']
@@ -139,11 +177,16 @@ class CommentScanner:
                 raise
             except CollectionError as exc:
                 c.errors.add(str(exc)); c.reply_queue.popleft(); publish(); continue
+            c.reply_successful_pages+=1
             try:
                 for reply in page['items']:
-                    if self.examine(c,reply,parent) and state['missing']:
+                    fresh=self.examine(c,reply,parent)
+                    if fresh and state['missing']:
                         state['missing']-=1; c.missing_replies-=1
-                    if reply['id'] in c.retained: self.retain(c,top,context=True)
+                    if reply['id'] in c.retained:
+                        if fresh: c.extra_reply_matches+=1
+                        state['has_match']=True
+                        self.retain(c,top,context=True)
                 token=page.get('nextPageToken')
                 if not token or token in state['tokens']:
                     if token: c.limitations.add('Repeated reply page token')

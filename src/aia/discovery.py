@@ -76,14 +76,25 @@ class SharedDiscovery:
 
     def can_search(self):
         r,s=self.e.resources,self.e.settings
-        return r.search_requests<s.search_limit and not r.provider_search_blocked
+        return len(self.e.store.bundles())<s.max_videos and r.search_requests<s.search_limit and not r.provider_search_blocked and not r.daily_search_blocked
+
+    def top_work(self, vid):
+        c=self.coverage.get(vid)
+        return c is None or c.get('top_level_continuable',not c.get('top_level_exhausted',True))
+
+    def allocate_replies(self, choices):
+        c=list(self.coverage.values())
+        self.e.resources.allocate_replies(sum(x.get('top_level_pages',0) for x in c),
+            sum(x.get('top_level_matches',0)+x.get('embedded_reply_matches',0) for x in c),
+            sum(x.get('reply_successful_pages',0) for x in c),sum(x.get('extra_reply_matches',0) for x in c),
+            any(self.top_work(v) for v in choices))
 
     def has_queries(self):
         return any(query_key(q) and query_key(q) not in self.queries for q in self.pending_queries)
 
     def can_upload(self):
         e=self.e
-        return not self.uploads_done and e.settings.search_scope=='original channel' and e.original.discussion.channel_id and hasattr(e.source,'uploads')
+        return len(e.store.bundles())<e.settings.max_videos and not self.uploads_done and e.settings.search_scope=='original channel' and e.original.discussion.channel_id and hasattr(e.source,'uploads')
 
     async def uploads(self):
         if not self.can_upload(): return
@@ -181,7 +192,11 @@ class SharedDiscovery:
                 'followup_retained':sum(c['retained'] for c in self.coverage.values()),
                 'followup_matching_comments':sum(c['matching_comments'] for c in self.coverage.values()),
                 'top_level_pages':sum(c.get('top_level_pages',0) for c in self.coverage.values()),
-                'extra_reply_requests':sum(c.get('reply_pages',0) for c in self.coverage.values())}
+                'extra_reply_requests':sum(c.get('reply_pages',0) for c in self.coverage.values()),
+                'top_level_matches':sum(c.get('top_level_matches',0) for c in self.coverage.values()),
+                'embedded_reply_matches':sum(c.get('embedded_reply_matches',0) for c in self.coverage.values()),
+                'extra_reply_matches':sum(c.get('extra_reply_matches',0) for c in self.coverage.values()),
+                'reply_successful_pages':sum(c.get('reply_successful_pages',0) for c in self.coverage.values())}
 
     async def run(self,outcomes):
         e=self.e; s=e.settings; self.pass_number+=1
@@ -191,17 +206,24 @@ class SharedDiscovery:
         pass_limited=False
         try:
             for round_number in range(s.discovery_rounds):
-                e.resources.check()
+                e.resources.check_discovery()
                 if all(e.discovery_goal(o['key']) for o in outcomes): break
                 if e.global_collection_exhausted(): break
                 before=(len(self.queries),sum(x['examined']+x.get('top_level_pages',0)+x.get('reply_pages',0) for x in self.coverage.values()),len(self.coverage),len(self.failed),len(self.excluded),self.uploads_done)
                 # Keep pending search results across passes. Never discard them due to replacement.
                 count=0
-                while self.can_search() and self.has_queries() and queries<s.searches_per_candidate and count<2:
+                # Do not spend the entire search budget creating a queue that the
+                # approved collection budget cannot reach. Allow fresh searches
+                # again as the unscanned backlog shrinks.
+                while self.can_search() and self.has_queries() and queries<s.searches_per_candidate and count<2 and (
+                    not s.adaptive_reply_allocation or sum(v not in self.coverage for v in self.available()) < max(4,s.videos_per_candidate*2)) :
                     q=next(q for q in self.pending_queries if query_key(q) and query_key(q) not in self.queries)
                     await self.search(q[:250]); queries+=1; count+=1
                 if not self.available() and self.can_upload(): await self.uploads()
                 choices=self.available()
+                self.allocate_replies(choices)
+                if not e.resources.allow_extra_replies():
+                    choices=[v for v in choices if self.top_work(v)]
                 # Rotate by completed page depth, then priority. Give unexamined videos a first visit before extending.
                 order={v:i for i,v in enumerate(choices)}
                 choices.sort(key=lambda v:(self.coverage.get(v,{}).get('top_level_pages',0),order[v]))
@@ -226,6 +248,10 @@ class SharedDiscovery:
                     if e.global_collection_exhausted(): break
                     if e.resources.collection_requests>=e.resources.candidate_collection_end:
                         pass_limited=True; break
+                    # Recalculate after every visit; reply-only work can use
+                    # unused allocation once broader top-level work is gone.
+                    self.allocate_replies(self.available())
+                    if not e.resources.allow_extra_replies() and not self.top_work(vid): continue
                     examined.add(vid); e.resources.tool_calls+=1
                     e.emit('discovery','tool_start','Scan shared discussion',details={'video':vid})
                     try:
@@ -248,7 +274,7 @@ class SharedDiscovery:
             return 'technical failure',list(range(start,len(self.history)))
         finally:
             e.resources.candidate_collection_end=None
-        if e.global_collection_exhausted(): status='budget limited'
+        if e.global_collection_exhausted() or e.resources.discovery_stop: status='budget limited'
         elif not self.coverage and (not self.can_search() and not self.offered): status='budget limited'
         elif not any(x['examined'] or x.get('top_level_pages',0) or x['complete'] for x in self.coverage.values()) and any('error' in h for h in self.history): status='technical failure'
         elif pass_limited or self.work_possible() or self.failed or any(not x['complete'] for x in self.coverage.values()): status='coverage limited'
