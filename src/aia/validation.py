@@ -2,7 +2,7 @@
 
 from aia.errors import EvidenceError
 from aia.models import (
-    AccountAssessment, Citation, CollectiveAssessment, Confidence, Finding, ReviewLevel,
+    AccountAssessment, Citation, CollectiveAssessment, Confidence, Finding, ReviewLevel, Signal,
 )
 from aia.state import EvidenceStore
 
@@ -58,17 +58,43 @@ def validate_collective(assessment: CollectiveAssessment, targets: set[str], sto
     _nonempty(assessment.summary, "Collective summary")
     if len(assessment.findings) > 30:
         raise EvidenceError("Collective assessment exceeds the finding limit")
-    for finding in assessment.findings:
-        _nonempty(finding.observation, "Collective observation")
-        _nonempty(finding.interpretation, "Collective interpretation")
-        accounts, discussions = set(finding.account_keys), set(finding.discussion_keys)
-        if len(accounts) < 2 or not accounts <= targets:
-            raise EvidenceError("Collective finding must concern at least two selected accounts")
-        if len(discussions) < 2 or len(discussions) != len(finding.discussion_keys):
-            raise EvidenceError("Collective finding must identify at least two distinct discussions")
-        if len(accounts) != len(finding.account_keys):
-            raise EvidenceError("Collective finding contains duplicate accounts")
-        observed = _citations(finding.citations, store, accounts, visible)
-        # Every claimed group member must be evidenced in every claimed discussion.
-        if observed != {(a, d) for a in accounts for d in discussions}:
-            raise EvidenceError("Collective citations do not establish all claimed participation")
+    for index, finding in enumerate(assessment.findings,1):
+        try:
+            _nonempty(finding.observation, "Collective observation")
+            _nonempty(finding.interpretation, "Collective interpretation")
+            accounts, discussions = set(finding.account_keys), set(finding.discussion_keys)
+            if len(accounts)<2 or not accounts<=targets or len(accounts)!=len(finding.account_keys):
+                raise EvidenceError('Declare at least two distinct supplied target account keys')
+            if not discussions or len(discussions)!=len(finding.discussion_keys):
+                raise EvidenceError('Declare distinct discussion keys (use exact youtube:VIDEO keys)')
+            observed=_citations(finding.citations,store,accounts,visible)
+            if {a for a,_ in observed}!=accounts or {d for _,d in observed}!=discussions:
+                raise EvidenceError('Citations must support every declared account and discussion, and no undeclared discussion')
+            if finding.signal in {Signal.PARTICIPATION,Signal.CROSS_SUBJECT}:
+                # Recurring group participation across discussions needs the full grid.
+                if len(discussions)<2:
+                    raise EvidenceError('Recurring co-participation/cross-subject group findings need at least two distinct discussions; use another supported observation or omit this finding')
+                if observed!={(a,d) for a in accounts for d in discussions}:
+                    raise EvidenceError('Recurring group finding needs a cited comment for every claimed account in every claimed discussion')
+            if finding.signal==Signal.INTERACTION:
+                # Require actual reply edges among the cited statements, not merely co-occurrence.
+                rows=[store.evidence(c.evidence_id).comment for c in finding.citations]
+                by_id={(c.discussion_key,c.native_id):c for c in rows}
+                linked_accounts=set(); linked_discussions=set()
+                for c in rows:
+                    parent=by_id.get((c.discussion_key,c.parent_id))
+                    if parent and parent.account_key!=c.account_key:
+                        linked_accounts.update((parent.account_key,c.account_key))
+                        linked_discussions.add(c.discussion_key)
+                if linked_accounts!=accounts or linked_discussions!=discussions:
+                    raise EvidenceError('Direct interaction requires cited parent and reply statements linking all declared accounts and discussions')
+            if finding.signal==Signal.TIMING:
+                timed={store.evidence(c.evidence_id).comment.account_key for c in finding.citations
+                       if store.evidence(c.evidence_id).comment.published_at is not None}
+                if timed!=accounts:
+                    raise EvidenceError('Timing observation requires a cited timestamped comment for every declared account')
+            # Other observations require exact provenance and complete declared scope,
+            # not a fictitious Cartesian co-participation grid. Semantic validity
+            # still requires review; this validator cannot establish coordination.
+        except EvidenceError as exc:
+            raise EvidenceError(f'Collective finding {index} ({finding.signal}): {exc}') from exc

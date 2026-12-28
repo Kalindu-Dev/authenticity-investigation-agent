@@ -31,7 +31,7 @@ def records_packet(records, char_limit):
         group=active.popleft()
         r=group.popleft(); c=r.comment
         if group: active.append(group)
-        row={'id':r.evidence_id,'video':c.discussion_id,'account':c.account_key,
+        row={'id':r.evidence_id,'video':c.discussion_id,'discussion_key':c.discussion_key,'account':c.account_key,
              'text':c.text,'parent':c.parent_id,'likes':c.score,
              'time':c.published_at.isoformat() if c.published_at else None}
         size=len(compact(row))+(1 if rows else 0)

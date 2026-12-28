@@ -8,6 +8,7 @@ from aia.agents import prompts
 from aia.agents.engine import Plan, DiscoveryStrategy, compact, fit_evidence
 from aia.errors import AIAError, AgentError, BudgetExceeded
 from aia.models import AccountAssessment, CollectiveAssessment
+from aia.analysis.patterns import participation_patterns, reply_interactions
 
 @dataclass
 class Context:
@@ -94,6 +95,7 @@ class OpenAIBackend:
                  'remaining_search_requests':max(0,s.search_limit-e.resources.search_requests),
                  'remaining_collection_requests':max(0,s.collection_limit-e.resources.collection_requests),
                  'per_video_top_level_page_limit':s.followup_pages,'per_video_extra_reply_limit':s.followup_reply_requests,
+                 'reply_allocation':e.resources.reply_allocation,'discovery_time_remaining_seconds':round(e.resources.discovery_time_left()),
                  'eligible_account_count':len(e.scan_targets),
                  'available_videos':[]}
         used=len(compact(payload))+256
@@ -118,7 +120,7 @@ class OpenAIBackend:
             if d.native_id in vids:
                 coverage=e.shared.coverage.get(d.native_id,{})
                 if d.description: descriptions[d.native_id]=d.description
-                videos.append({'id':d.native_id,'title':d.title,'published_at':d.published_at.isoformat() if d.published_at else None,
+                videos.append({'id':d.native_id,'discussion_key':d.key,'title':d.title,'published_at':d.published_at.isoformat() if d.published_at else None,
                     'examined':coverage.get('examined',len(b.comments)),'complete':b.complete,'limitations':list(b.limitations)})
         parents={(r.comment.discussion_key,r.comment.parent_id) for r in records if r.comment.parent_id}
         context=[]
@@ -164,6 +166,13 @@ class OpenAIBackend:
         # Provide all target evidence that fits, not only preselected co-participation patterns.
         payload,visible=fit_evidence(payload,records,e.settings.context_chars)
         if not visible: raise BudgetExceeded('No collective evidence fits the context allowance')
+        visible_records=tuple(r for r in records if r.evidence_id in visible)
+        hints={'recurring_participation':[{'account_keys':p.account_keys,'discussion_keys':p.discussion_keys,'evidence_ids':p.evidence_ids}
+                 for p in participation_patterns(visible_records,targets,limit=12) if len(p.evidence_ids)<=150],
+               'direct_reply_edges':reply_interactions(visible_records,targets,limit=30)}
+        # Hints do not replace full evidence. Add only if they fit, and never cite them as evidence.
+        if len(compact(dict(payload,deterministic_hints=hints)))<=e.settings.context_chars:
+            payload['deterministic_hints']=hints
         if payload['evidence_scope']['omitted']:
             e.emit('collective','context_limited','Some evidence could not fit the configured context',details=payload['evidence_scope'])
         out=await self.run(Context(e,'collective'),payload)

@@ -11,7 +11,7 @@ DISCOVERY = BASE + ('Review the actual shared scan coverage, available video met
     'Decide what new topical searches or already discovered videos would use the remaining allowance most productively. '
     'Return queries that add a genuinely different topical angle; return an empty list when no useful additional search is justified. '
     'In priority_video_ids, list only supplied video IDs that are worth examining or extending. Do not invent IDs. '
-    'Explain the rationale briefly, including whether deeper scanning or wider discovery is useful. '
+    'Explain the rationale briefly, including whether deeper scanning or wider discovery is useful. Consider the remaining collection budget, reply allocation and measured retrieval yields. Do not equate a high match yield with suspicion or request an increase to approved limits. '
     'Do not treat a zero-match partial scan as evidence of absence. Python executes the search and bounded pagination. '
     'Do not produce account assessments.')
 INDIVIDUAL = BASE + ('Analyze the supplied statements from the assigned account across discussions, including chronology, wording, context, '
@@ -23,6 +23,13 @@ INDIVIDUAL = BASE + ('Analyze the supplied statements from the assigned account 
     'Use the available context fully and provide a coherent, sufficiently detailed assessment. If validation feedback is supplied, correct the output without inventing evidence.')
 COLLECTIVE = BASE + ('Examine recurring participation, textual patterns, chronology and reply relationships among the supplied accounts. '
     'Consider shared audiences, popular discussions and common opinions as ordinary explanations. Do not claim coordination from co-occurrence alone. '
-    'Use parent context only for interpretation. Each collective finding must cite each claimed account in each claimed discussion, with exact substrings from the supplied evidence. '
-    'If evidence_scope indicates omissions or scans are incomplete, acknowledge the limits. If no recurring pattern is supported, return no findings. '
+    'Use parent context only for interpretation unless the parent is explicitly in the target evidence. Each finding needs exact quotes from visible evidence supporting every declared account and discussion. '
+    'Copy the exact account and discussion_key values from evidence (youtube:VIDEO, not just the native video ID). '
+    'For observed co-participation or cross-subject group pattern, cite each declared account in EACH of at least two distinct discussions; '
+    'do not choose these signals for a single shared discussion. For observed direct interaction, cite actual reply and parent statements from different target accounts in the same discussion; '
+    'all declared accounts and discussions must be linked by the cited reply edges. For temporal concentration, cite timestamped statements for every account. '
+    'Other supported findings (e.g. similar text or counterevidence) may span one or multiple discussions; cite each account and each discussion actually claimed. '
+    'Do not stretch a finding to include accounts or discussions without evidence. Use a smaller supported scope or omit the finding. Deterministic hints are pointers to supplied evidence, not citations themselves. '
+    'If evidence_scope indicates omissions or scans are incomplete, acknowledge limits. If no collective pattern is supported, a cautious summary with an empty findings list is valid. '
+    'When validation_feedback starts with SUMMARY ONLY, return no findings and summarize evidence scope and limitations without unsupported pattern claims. '
     'Provide a thorough, evidence-grounded synthesis, not a forced conclusion. Correct validation feedback without inventing evidence.')

@@ -44,6 +44,7 @@ class Signal(StrEnum):
     INCONSISTENCY = "apparent inconsistency"
     TIMING = "temporal concentration"
     PARTICIPATION = "observed co-participation"
+    INTERACTION = "observed direct interaction"
     ALIGNMENT = "observed semantic alignment"
     CROSS_SUBJECT = "cross-subject group pattern"
     DISCLOSURE = "explicit disclosure"
