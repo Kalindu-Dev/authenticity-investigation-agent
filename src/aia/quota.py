@@ -1,13 +1,14 @@
-"""Persistent application-wide daily YouTube safeguards (UTC, not provider quota)."""
+"""Persistent application-wide daily YouTube safeguards (Pacific time, not provider quota)."""
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 import sqlite3
 from aia.errors import BudgetExceeded
 
 # Code-level local ceilings, deliberately separate from per-investigation values.
 DAILY_SEARCH_LIMIT=100
-DAILY_COLLECTION_LIMIT=8000
+DAILY_COLLECTION_LIMIT=10000
 
 
 class DailyQuota:
@@ -27,7 +28,7 @@ class DailyQuota:
 
     @staticmethod
     def day():
-        return datetime.now(timezone.utc).date().isoformat()
+        return datetime.now(ZoneInfo("America/Los_Angeles")).date().isoformat()
 
     def reserve(self, search):
         category='search' if search else 'collection'
@@ -38,7 +39,7 @@ class DailyQuota:
                 row=db.execute('SELECT used FROM daily_usage WHERE day=? AND category=?',(day,category)).fetchone()
                 used=row[0] if row else 0
                 if used>=self.limits[category]:
-                    raise BudgetExceeded(f'Application daily YouTube {category} safeguard reached (UTC)')
+                    raise BudgetExceeded(f'Application daily YouTube {category} safeguard reached (Pacific time)')
                 db.execute('INSERT INTO daily_usage VALUES (?,?,?) ON CONFLICT(day,category) DO UPDATE SET used=excluded.used',(day,category,used+1))
         except sqlite3.Error:
             raise BudgetExceeded('Local daily quota accounting unavailable; API request not sent') from None
@@ -47,4 +48,4 @@ class DailyQuota:
         day=self.day()
         with self.connect() as db:
             rows=dict(db.execute('SELECT category,used FROM daily_usage WHERE day=?',(day,)))
-        return {'utc_date':day,'used':{k:rows.get(k,0) for k in self.limits},'limits':dict(self.limits)}
+        return {'pacific_date':day,'used':{k:rows.get(k,0) for k in self.limits},'limits':dict(self.limits)}

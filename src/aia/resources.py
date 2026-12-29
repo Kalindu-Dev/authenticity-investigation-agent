@@ -24,7 +24,6 @@ class Resources:
     by_agent: dict = field(default_factory=dict)
     by_endpoint: dict = field(default_factory=dict)
     cache_hits: dict = field(default_factory=dict)
-    candidate_collection_end: int | None = None
     discovery_model_blocked: bool = False
     provider_search_blocked: bool = False
     provider_collection_blocked: bool = False
@@ -36,23 +35,38 @@ class Resources:
     phase_started: float = field(default_factory=monotonic)
     phase_seconds: dict = field(default_factory=dict)
     discovery_stop: str | None = None
-    reply_soft_limit: int | None = None
-    defer_replies: bool = False
-    reply_allocation: dict = field(default_factory=dict)
+    web_search_calls: int = 0
     collective_expected: bool = False
+    paused_at: float | None = None
+    phase_usage: dict = field(default_factory=dict)
+    phase_baseline: dict = field(default_factory=dict)
 
     def __post_init__(self):
         # Pydantic model_copy(update=...) does not validate: protect runtime entry points too.
         self.settings=Settings.model_validate(self.settings.model_dump())
         HARD_LIMITS.enforce(self.settings)
 
+    def counters(self):
+        return {k:getattr(self,k) for k in ('collection_requests','search_requests','model_requests','input_tokens','output_tokens','web_search_calls','tool_calls')}
+
     def set_phase(self, phase):
-        now=monotonic()
+        now=self.paused_at if self.paused_at is not None else monotonic()
+        self.phase_usage[self.phase]={k:v-self.phase_baseline.get(k,0)+self.phase_usage.get(self.phase,{}).get(k,0) for k,v in self.counters().items()}
+        self.phase_baseline=self.counters()
         self.phase_seconds[self.phase]=self.phase_seconds.get(self.phase,0)+now-self.phase_started
         self.phase, self.phase_started=phase,now
 
+    def pause_clock(self):
+        if self.paused_at is not None:raise RuntimeError('Clock already paused')
+        self.paused_at=monotonic()
+
+    def resume_clock(self):
+        if self.paused_at is None:return
+        paused=monotonic()-self.paused_at
+        self.started+=paused; self.phase_started+=paused; self.paused_at=None
+
     def elapsed(self):
-        return monotonic()-self.started
+        return (self.paused_at if self.paused_at is not None else monotonic())-self.started
 
     def discovery_time_left(self):
         return max(0,self.settings.timeout_seconds-self.settings.analysis_time_reserve-self.elapsed())
@@ -76,36 +90,13 @@ class Resources:
     def individual_time_left(self):
         return max(0,self.settings.timeout_seconds-self.elapsed()-self.collective_protection()['seconds'])
 
-    def allocate_replies(self, top_pages, top_matches, reply_pages, reply_matches, broader_work):
-        """Soft global target; unused reply/top-level allocations can flow to the other.
-
-        Compare unique matched comments per successful logical page only after a
-        modest sample. These are observed yields, not predictions of authorship.
-        """
-        if not self.settings.adaptive_reply_allocation:
-            self.defer_replies=False
-            return
-        share=self.settings.reply_budget_share
-        if top_pages>=10 and reply_pages>=5:
-            top_rate=top_matches/top_pages
-            reply_rate=reply_matches/reply_pages
-            if reply_rate>1.3*top_rate and reply_matches>=2: share+=.10
-            elif top_rate>0 and reply_rate<.5*top_rate: share-=.05
-        share=max(.05,min(.8,share))
-        self.reply_soft_limit=max(1,int(self.settings.collection_limit*share))
-        self.defer_replies=bool(broader_work)
-        self.reply_allocation={'target_share':round(share,3),'soft_request_target':self.reply_soft_limit,
-                               'broader_top_level_work':bool(broader_work),'top_page_matches':top_matches,
-                               'extra_reply_matches':reply_matches,'top_pages':top_pages,'reply_pages':reply_pages}
-
     def allow_extra_replies(self):
-        return not (self.defer_replies and self.reply_soft_limit is not None and
-                    self.by_endpoint.get('comments',0)>=self.reply_soft_limit)
+        return True
 
     def check(self):
         if self.cancelled.is_set():
             raise BudgetExceeded('Investigation cancelled')
-        if monotonic() - self.started >= self.settings.timeout_seconds:
+        if self.elapsed() >= self.settings.timeout_seconds:
             raise BudgetExceeded('Investigation time budget exhausted')
 
     def reserve_api(self, search: bool, endpoint: str | None = None):
@@ -116,8 +107,6 @@ class Resources:
             raise BudgetExceeded('YouTube provider quota exhausted for this request category')
         key = 'search_requests' if search else 'collection_requests'
         limit = self.settings.search_limit if search else self.settings.collection_limit
-        if not search and self.candidate_collection_end is not None and self.collection_requests >= self.candidate_collection_end:
-            raise BudgetExceeded('Shared discovery pass collection allowance exhausted')
         if getattr(self, key) >= limit:
             raise BudgetExceeded(f'{key} budget exhausted')
         if self.daily_quota is not None:
@@ -139,7 +128,7 @@ class Resources:
                 (self.output_tokens+self.unresolved_output_estimate if outputs is None else outputs) * s.output_price) / 1e6
 
     def reserve_model(self, role: str, estimated_input: int):
-        discovery=role in {'planning','discovery'}
+        discovery=self.phase!='analysis' and role in {'planning','discovery','strategist','manager','content','factual','patterns'}
         self.check_discovery() if discovery else self.check()
         s = self.settings
         if self.pending or (self.unknown_model_requests and s.spending_limit is not None):
@@ -147,7 +136,7 @@ class Resources:
         ceiling = s.model_requests - (s.analysis_reserve if discovery else 0)
         input_ceiling=s.input_tokens-(s.analysis_input_reserve if discovery else 0)
         output_ceiling=s.output_tokens-(s.analysis_output_reserve if discovery else 0)
-        if role=='individual':
+        if role=='individual' or (self.phase=='analysis' and role in {'content','factual','patterns'}):
             protection=self.collective_protection()
             ceiling-=protection['requests']
             input_ceiling-=protection['input_tokens']
@@ -162,7 +151,7 @@ class Resources:
             raise BudgetExceeded('Model request or token allowance exhausted')
         cost = self.cost(used_input + estimated_input, used_output + output)
         if s.spending_limit is not None and cost > s.spending_limit:
-            if role in {'planning','discovery'}:
+            if role in {'planning','discovery','strategist','manager','content','factual','patterns'}:
                 self.discovery_model_blocked = True
             raise BudgetExceeded('Estimated spending allowance exhausted')
         self.model_requests += 1
@@ -190,13 +179,15 @@ class Resources:
 
     def snapshot(self):
         phases=dict(self.phase_seconds)
-        phases[self.phase]=phases.get(self.phase,0)+monotonic()-self.phase_started
+        phases[self.phase]=phases.get(self.phase,0)+(self.paused_at if self.paused_at is not None else monotonic())-self.phase_started
+        usage_by_phase={k:dict(v) for k,v in self.phase_usage.items()}
+        usage_by_phase[self.phase]={k:v-self.phase_baseline.get(k,0)+usage_by_phase.get(self.phase,{}).get(k,0) for k,v in self.counters().items()}
         return {'search_requests':self.search_requests,'collection_requests':self.collection_requests,
                 'model_requests':self.model_requests,'input_tokens':self.input_tokens,
                 'output_tokens':self.output_tokens,'unknown_model_requests':self.unknown_model_requests,
                 'unresolved_input_estimate':self.unresolved_input_estimate,'unresolved_output_estimate':self.unresolved_output_estimate,
                 'tool_calls':self.tool_calls,'estimated_cost_usd':self.cost(),
-                'elapsed_seconds':round(monotonic()-self.started,2),
+                'elapsed_seconds':round(self.elapsed(),2),'clock_paused':self.paused_at is not None,'usage_by_phase':usage_by_phase,
                 'by_agent':{k:dict(v) for k,v in self.by_agent.items()},
                 'by_endpoint':dict(self.by_endpoint),'cache_hits':dict(self.cache_hits),
                 'estimated_youtube_quota':{'search_calls':self.search_requests,'other_read_units':self.collection_requests},
@@ -204,4 +195,4 @@ class Resources:
                 'discovery_model_blocked':self.discovery_model_blocked,
                 'daily_search_blocked':self.daily_search_blocked,'daily_collection_blocked':self.daily_collection_blocked,
                 'phase':self.phase,'phase_seconds':{k:round(v,2) for k,v in phases.items()},
-                'discovery_stop':self.discovery_stop,'reply_allocation':dict(self.reply_allocation),'collective_protection':self.collective_protection()}
+                'discovery_stop':self.discovery_stop,'hosted_web_search_calls':self.web_search_calls,'collective_protection':self.collective_protection()}
