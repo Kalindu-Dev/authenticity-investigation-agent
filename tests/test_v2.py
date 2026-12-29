@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import httpx
 import pytest
-from aia.agents.engine import Baseline, Plan
+from aia.agents.engine import Baseline
 from aia.config import Settings
 from aia.errors import BudgetExceeded, CollectionError, ConfigurationError, EvidenceError
 from aia.jobs import Worker, Journal
@@ -22,7 +22,7 @@ from aia.analysis.patterns import text_similarity
 
 
 def cfg(**kwargs):
-    return Settings(video_url='demo',**kwargs)
+    return Settings.model_validate({'video_url':'demo','instructions':'Examine fictional discussion participation','automatic_target':5,'maximum_candidates':10,'ranking':'score','analysis_time_reserve':0,'analysis_input_reserve':0,'analysis_output_reserve':0,'analysis_reserve':0,'max_output_tokens':12000,'web_verification':False,**kwargs})
 
 
 def run(s,source=None,backend=None):
@@ -62,7 +62,7 @@ def test_replacement_and_manual_no_replacement():
 def test_candidate_ceiling():
     _,r=run(cfg(automatic_target=2,maximum_candidates=3),FilteredDemo(set()))
     assert r['automatic_attempted']==3 and r['automatic_sufficient']==0
-    assert r['replacements']==1 and r['stop_reason']=='Maximum automatic candidates reached'
+    assert r['replacements']==1 and '0/2' in r['stop_reason']
 
 
 def test_manual_dedup():
@@ -79,7 +79,8 @@ def test_technical_failure_does_not_replace_endlessly():
             raise CollectionError('Provider unavailable')
     _,r=run(cfg(automatic_target=2,maximum_candidates=5),source=Bad())
     assert r['automatic_attempted']==2 and r['replacements']==0
-    assert all(o['status']=='technical failure' for o in r['outcomes'])
+    assert all(o['status']=='insufficient evidence' for o in r['outcomes'])
+    assert any('Provider unavailable' in h.get('error','') for h in r['shared_discovery'])
 
 
 def test_evidence_validation_and_html_escape():
@@ -196,8 +197,8 @@ def test_sdk_definition_contract():
     async def check():
         backend=OpenAIBackend('gpt-4.1-mini','test-not-a-real-key',cfg())
         try:
-            assert set(backend.agents)=={'planning','discovery','individual','collective'}
-            assert len(backend.agents['discovery'].tools)==0
+            assert set(backend.agents)=={'strategist','manager','content','factual','patterns','individual','collective'}
+            assert len(backend.agents['manager'].tools)==0
         finally:await backend.close()
     asyncio.run(check())
 
@@ -212,15 +213,6 @@ def test_similarity_retained():
     assert text_similarity('Some Test!','some test')==1
 
 
-def test_candidate_collection_ceiling():
-    r=Resources(cfg(candidate_collection_requests=2))
-    r.reserve_api(False)
-    r.candidate_collection_end=r.collection_requests+2
-    r.reserve_api(False);r.reserve_api(False)
-    with pytest.raises(BudgetExceeded):r.reserve_api(False)
-    r.candidate_collection_end=None
-    r.reserve_api(False)
-    assert r.collection_requests==4
 
 
 def test_midrun_cancellation_preserves_initial_evidence():

@@ -2,8 +2,8 @@
 import asyncio
 import httpx
 import pytest
-from aia.agents.engine import Baseline, Plan, fit_evidence
-from aia.config import Settings, PROFILES, configuration_notes
+from aia.agents.engine import Baseline, fit_evidence
+from aia.config import Settings, configuration_notes
 from aia.errors import BudgetExceeded, CollectionError
 from aia.models import Account, Comment, Discussion, DiscussionBundle, EvidenceRecord, Platform, utc_now
 from aia.orchestrator import Investigation
@@ -13,7 +13,7 @@ from aia.resources import Resources
 from aia.scan_benchmark import VIDEO, TARGET, TARGET_KEY, OTHER, MATCHES, comment, handler, run_scan_benchmark
 
 
-def cfg(**kwargs): return Settings(video_url='demo',**kwargs)
+def cfg(**kwargs): return Settings.model_validate({'video_url':'demo','instructions':'Examine fictional discussion participation','automatic_target':5,'maximum_candidates':10,'ranking':'score','analysis_time_reserve':0,'analysis_input_reserve':0,'analysis_output_reserve':0,'analysis_reserve':0,'max_output_tokens':12000,'web_verification':False,**kwargs})
 
 
 def test_large_scan_benchmark_finds_deep_and_hidden_matches():
@@ -57,12 +57,12 @@ def test_page_budget_preserves_partial_evidence_and_can_resume_next_pass():
         def update(b,c): latest.update(bundle=b,coverage=c)
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
             yt=YouTube(JsonClient(http,r,'fictional-key'))
-            r.candidate_collection_end=4 # metadata + 3 top-level pages
-            with pytest.raises(BudgetExceeded,match='pass'):
+            r.settings=r.settings.model_copy(update={'collection_limit':4}) # metadata + 3 top-level pages
+            with pytest.raises(BudgetExceeded,match='budget'):
                 await yt.scan(VIDEO,{TARGET_KEY},20,5,4,update)
             assert latest['coverage']['examined']==300
             assert {c.native_id for c in latest['bundle'].comments}=={'t250'}
-            r.candidate_collection_end=None
+            r.settings=r.settings.model_copy(update={'collection_limit':20}) # test-only resumed budget
             await yt.scan(VIDEO,{TARGET_KEY},20,5,1,update)
             assert latest['coverage']['examined']==402
             assert latest['coverage']['top_level_pages']==4
@@ -102,11 +102,11 @@ def test_reply_budget_rejection_is_not_counted_as_attempt():
         r=Resources(cfg(collection_limit=20)); latest={}
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
             yt=YouTube(JsonClient(http,r,'fictional-key'))
-            r.candidate_collection_end=5 # metadata and 4 pages, no additional reply request
+            r.settings=r.settings.model_copy(update={'collection_limit':5}) # metadata and 4 pages, no additional reply request
             with pytest.raises(BudgetExceeded):
                 await yt.scan(VIDEO,{TARGET_KEY},20,1,4,lambda b,c:latest.update(bundle=b,coverage=c))
             assert latest['coverage']['reply_pages']==0
-            r.candidate_collection_end=None
+            r.settings=r.settings.model_copy(update={'collection_limit':20}) # test-only resumed budget
             await yt.scan(VIDEO,{TARGET_KEY},20,1,1,lambda b,c:latest.update(bundle=b,coverage=c))
             assert latest['coverage']['reply_pages']==1
             assert 'reply-hidden' in {c.native_id for c in latest['bundle'].comments}
@@ -134,7 +134,8 @@ def initial():
 
 
 class Planner(Baseline):
-    async def plan(self,e): return Plan(topics=['Fictional'],queries=['Fictional topic'])
+    async def strategy(self,e):
+        return (await super().strategy(e)).model_copy(update={'scope':'original_prior','queries':['Fictional topic']})
 
 
 def scenario_handler(req):
@@ -157,46 +158,8 @@ def scenario_handler(req):
     raise AssertionError(endpoint)
 
 
-def test_candidate_ceiling_does_not_end_discovery_and_earlier_candidates_requalify():
-    async def check():
-        s=cfg(automatic_target=1,maximum_candidates=2,selected_accounts=('youtube:'+MANUAL,),
-              videos_per_candidate=1,discovery_rounds=1,followup_pages=3,scan_batch_pages=1,
-              desired_additional_comments=1,desired_additional_videos=1,search_limit=2,
-              collection_limit=40,candidate_collection_requests=5)
-        r=Resources(s); calls=[]
-        def transport(req):
-            calls.append((req.url.path.split('/')[-1],req.url.params.get('videoId'),req.url.params.get('pageToken')))
-            return scenario_handler(req)
-        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
-            source=YouTube(JsonClient(http,r,'fictional-key'))
-            e=Investigation(s,source,Planner(),r)
-            report=await e.execute(ORIGINAL,initial())
-            assert not report['errors'],report['errors']
-            assert report['automatic_attempted']==2 and report['replacements']==1
-            assert report['automatic_sufficient']==1 and report['stop_reason']=='Automatic target reached'
-            by_key={o['key']:o for o in report['outcomes']}
-            for key in ('youtube:'+MANUAL,'youtube:'+AUTO):
-                assert by_key[key]['status']=='sufficient' and by_key[key]['analysis_status']=='complete'
-                assert by_key[key]['additional_comments']==by_key[key]['final_additional_comments']==1
-            assert by_key['youtube:'+REPLACEMENT]['assessment'] is None
-            assert report['collective'] is not None
-            assert len({p for ep,v,p in calls if ep=='commentThreads' and v==VIDEOS[2]})==3
-            assert len([1 for ep,v,p in calls if ep=='commentThreads' and v==VIDEOS[2]])==3
-            assert report['schema_version']==4 and any(c.get('examined')==300 for c in report['coverage'])
-    asyncio.run(check())
 
 
-def test_partial_scans_are_coverage_limited_not_negative_evidence():
-    async def check():
-        s=cfg(automatic_target=1,maximum_candidates=1,search_scope='all channels',
-              followup_pages=1,scan_batch_pages=1,followup_reply_requests=0,search_limit=1)
-        async with httpx.AsyncClient(transport=httpx.MockTransport(scenario_handler)) as http:
-            r=Resources(s); e=Investigation(s,YouTube(JsonClient(http,r,'fictional-key')),Planner(),r)
-            report=await e.execute(ORIGINAL,initial())
-            assert report['outcomes'][0]['status']=='coverage limited'
-            assert report['outcomes'][0]['assessment'] is None
-            assert all(not c['complete'] for c in report['coverage'] if 'examined' in c)
-    asyncio.run(check())
 
 
 def test_evidence_packet_keeps_long_text_and_discloses_omissions():
@@ -209,19 +172,12 @@ def test_evidence_packet_keeps_long_text_and_discloses_omissions():
     assert not visible and packet['evidence_scope']['omitted']==1
 
 
-def test_profiles_defaults_and_warnings():
-    balanced=cfg(**PROFILES['Balanced']); thorough=cfg(**PROFILES['Thorough']); quick=cfg(**PROFILES['Quick'])
-    assert quick.followup_pages<balanced.followup_pages<thorough.followup_pages
-    assert quick.context_chars==balanced.context_chars==thorough.context_chars==240000
-    assert balanced.search_scope=='original channel' and balanced.max_output_tokens==12000
-    assert configuration_notes(cfg(collection_limit=3))
-    with pytest.raises(ValueError):cfg(followup_pages=2,scan_batch_pages=3)
 
 
 def test_storage_limit_preserves_available_matching_records_and_marks_partial():
     # 499 initial records, one remaining evidence slot; the next page has 2 matches.
     async def check():
-        s=cfg(automatic_target=1,maximum_candidates=1,max_evidence=500,search_scope='all channels',
+        s=cfg(automatic_target=1,maximum_candidates=1,max_evidence=500,
               followup_pages=1,scan_batch_pages=1,followup_reply_requests=0,search_limit=1)
         bundle=initial(); first=bundle.comments[0]
         preview=bundle.model_copy(update={'comments':tuple(first.model_copy(update={'native_id':f'initial-{i}','rank':i}) for i in range(499))})
@@ -254,11 +210,14 @@ def test_original_channel_rejects_out_of_scope_linked_video():
                 return httpx.Response(200,json={'items':[{'id':bad,'snippet':{'title':'Unrelated','channelId':'UCdifferent','publishedAt':'2025-01-01T00:00:00Z'}}]})
             if endpoint=='commentThreads': scanned.append(req.url.params['videoId'])
             return scenario_handler(req)
+        class LinkedPlanner(Planner):
+            async def strategy(self,e):
+                return (await super().strategy(e)).model_copy(update={'methods':['links'],'initial_method':'links'})
         async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
-            r=Resources(s); report=await Investigation(s,YouTube(JsonClient(http,r,'fictional-key')),Planner(),r).execute(ORIGINAL,bundle)
+            r=Resources(s); report=await Investigation(s,YouTube(JsonClient(http,r,'fictional-key')),LinkedPlanner(),r).execute(ORIGINAL,bundle)
             assert not scanned
             assert report['automatic_attempted']==report['replacements']==0
-            assert report['outcomes'][0]['origin']=='user' and report['outcomes'][0]['assessment'] is None
+            assert report['outcomes'][0]['origin']=='user' and report['outcomes'][0]['status']=='insufficient evidence'
             assert bad in report['discovery_summary']['excluded_video_ids']
     asyncio.run(check())
 

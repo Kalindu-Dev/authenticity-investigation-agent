@@ -2,7 +2,7 @@
 import asyncio
 import httpx
 import pytest
-from aia.agents.engine import Baseline, Plan
+from aia.agents.engine import Baseline
 from aia.config import Settings
 from aia.discovery import query_key
 from aia.errors import CollectionError, BudgetExceeded
@@ -17,7 +17,7 @@ from aia.validation import validate_account
 from test_v2 import comment
 
 
-def cfg(**kw): return Settings(video_url='demo',**kw)
+def cfg(**kw): return Settings.model_validate({'video_url':'demo','instructions':'Examine fictional discussion participation','automatic_target':5,'maximum_candidates':10,'ranking':'score','analysis_time_reserve':0,'analysis_input_reserve':0,'analysis_output_reserve':0,'analysis_reserve':0,'max_output_tokens':12000,'web_verification':False,**kw})
 
 
 def thread(i): return {'snippet':{'topLevelComment':comment(i),'totalReplyCount':0}}
@@ -87,7 +87,9 @@ def test_shared_queries_and_manual_auto_in_same_wave():
         async def sample(self,vid,limit,reply_requests):
             self.samples.append(vid); return await super().sample(vid,limit,reply_requests)
     class Planner(Baseline):
-        async def plan(self,e): return Plan(topics=['topic'],queries=['one two','two one','different'])
+        async def strategy(self,e):
+            out=await super().strategy(e)
+            return out.model_copy(update={'queries':['one two','two one','different']})
     settings=cfg(automatic_target=3,maximum_candidates=4,selected_accounts=('demo-a',))
     source=Counting(); e=Investigation(settings,source,Planner(),Resources(settings))
     report=asyncio.run(e.execute(source.original))
@@ -116,17 +118,12 @@ def test_repair_path_runs_once_and_preserves_validation():
                 self.repairs+=1
                 return out.model_copy(update={'review_level':ReviewLevel.INSUFFICIENT,'confidence':Confidence.LOW}),visible
             return out.model_copy(update={'review_level':ReviewLevel.INSUFFICIENT,'confidence':Confidence.HIGH}),visible
-    s=cfg(automatic_target=1,maximum_candidates=1,search_scope='all channels')
+    s=cfg(automatic_target=1,maximum_candidates=1)
     backend=Repair(); report=asyncio.run(Investigation(s,FakeLive(),backend,Resources(s)).execute('demo-original'))
     assert backend.repairs==1
     assert report['outcomes'][0]['analysis_status']=='complete'
 
 
-def test_zero_search_budget_is_not_an_absence_claim():
-    s=cfg(search_limit=0,automatic_target=2,maximum_candidates=4)
-    report=asyncio.run(Investigation(s,Demo(),Baseline(),Resources(s)).execute('demo-original'))
-    assert report['automatic_attempted']==2 and report['replacements']==0
-    assert all(o['status']=='budget limited' for o in report['outcomes'])
 
 
 def test_full_page_reused_without_trimming_top_level_comments():

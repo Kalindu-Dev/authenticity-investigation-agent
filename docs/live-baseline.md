@@ -1,3 +1,5 @@
+> Historical v0.4.0 development record. The automatic calibration mechanism and command described below were removed in v0.5.0; these historical values are not active defaults.
+
 # First live v0.2 investigation — aggregate baseline
 
 Source: user's supplied `investigation.json` / `investigation.html`. Computed from structured report, not an additional provider run. The report itself is not redistributed in this archive.
