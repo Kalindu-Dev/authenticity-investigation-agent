@@ -1,158 +1,28 @@
-"""Local Streamlit interface. Run via `streamlit run app.py`."""
+"""Local Streamlit workspace; user objectives precede strategy execution."""
 import asyncio
 from pathlib import Path
+from urllib.parse import urlsplit
 import streamlit as st
-from aia.config import Settings, PROFILES, configuration_notes
+from aia.config import Settings, configuration_notes
+from aia.completion import PROFILES
 from aia.jobs import Worker, Journal, preview, environment
-from aia.calibration import FIELDS, recommend
-from aia.history import recent_observations, observation_from_json
 from aia.limits import HARD_LIMITS
-from aia.quota import DailyQuota, DAILY_COLLECTION_LIMIT, DAILY_SEARCH_LIMIT
+from aia.quota import DailyQuota
 from aia.reporting.writer import html_report,json_report
-
-
-def objectives_form(url):
-    st.subheader('Investigation objectives')
-    profile=st.selectbox('Investigation profile',list(PROFILES),index=1,key='aia4_profile',
-        help='Quick favors smaller scans; Balanced is the normal starting point; Thorough favors broader/deeper coverage. All allow full analytical reasoning.')
-    c1,c2=st.columns(2)
-    target=c1.number_input('Automatic account target',0,30,5,key='aia4_target',
-        help='Number of automatically selected accounts for which you want enough evidence for analysis. Not a count of suspicious accounts.')
-    manual_ceiling=c2.checkbox('Set candidate ceiling manually',key='aia4_ceiling_override',
-        help='The maximum counts all automatic candidates, including replacements, but not manually selected accounts.')
-    suggested_max=min(100,max(target,2*target))
-    maximum=c2.number_input('Maximum automatic candidates',0,100,suggested_max,key='aia4_max_candidates') if manual_ceiling else suggested_max
-    if not manual_ceiling: c2.caption(f'Automatic candidate ceiling: {maximum} (includes replacements)')
-    ranking=st.selectbox('Automatic ranking',['score','rank'],format_func=lambda v:'Highest likes' if v=='score' else 'YouTube relevance order')
-    scope=st.selectbox('Video discovery scope',['original channel','all channels'],index=0,key='aia4_scope',
-        help='Original channel restricts follow-up videos to earlier uploads from the source channel; all channels allows wider topical search.')
-    guidance=st.text_area('Investigation instructions (optional)',max_chars=2000)
-    with st.expander('Evidence objectives'):
-        st.caption('Minimum evidence qualifies an account for analysis. Desired evidence tells discovery when to try to collect more. Neither proves suspicious behavior.')
-        a,b=st.columns(2)
-        minimum_comments=a.number_input('Minimum additional comments',1,20,1)
-        minimum_videos=b.number_input('Minimum additional videos',1,10,1)
-        desired_comments=a.number_input('Desired additional comments',1,100,3)
-        desired_videos=b.number_input('Desired additional videos',1,20,2)
-    return Settings(video_url=url or 'demo',automatic_target=target,maximum_candidates=maximum,ranking=ranking,
-        search_scope=scope,instructions=guidance,min_additional_comments=minimum_comments,min_additional_videos=minimum_videos,
-        desired_additional_comments=desired_comments,desired_additional_videos=desired_videos),profile
-
-
-def resource_override(field, recommended, container=st):
-    label,low,high,help_text=FIELDS[field]
-    if container.checkbox('Override '+label,key='aia4_override_'+field,help=help_text):
-        return container.number_input(label,low,high,int(recommended),key='aia4_value_'+field,help=help_text)
-    container.caption(f'{label}: {recommended:,} (auto)')
-    return None
-
-
-def preview_settings(base,profile):
-    automatic=recommend(base,profile)
-    overrides={}
-    with st.expander('Initial discussion collection'):
-        st.caption('Preview collects the original sample before selecting accounts. Changing these settings requires a new preview; other resource limits do not.')
-        for field in ('initial_comments','initial_reply_requests','retries'):
-            val=resource_override(field,getattr(automatic,field))
-            if val is not None: overrides[field]=val
-    return recommend(base,profile,overrides=overrides),overrides
-
-
-def resolved_form(base,profile,bundle,usage,preview_cfg,preview_overrides,manual_count,demo):
-    # Import is optional; recent completed local journals are discovered automatically.
-    history=[] if demo else recent_observations()
-    with st.expander('Historical calibration'):
-        st.caption('Use operational statistics from comparable completed live investigations on the same channel. Comment text and account assessments do not affect budgets.')
-        use_history=st.checkbox('Use previous investigations',value=True,key='aia4_use_history')
-        imported=st.file_uploader('Optional: import a previous JSON report',type=['json'],key='aia4_history_import')
-        if imported is not None and not demo:
-            try:
-                obs=observation_from_json(imported.getvalue())
-                history=[obs]+[h for h in history if h!=obs]
-                st.success('Report statistics loaded for this configuration.')
-            except ValueError as exc: st.warning(str(exc))
-        st.caption(f'{len(history)} usable live report(s) available before matching scope and depth.')
-    if not use_history: history=[]
-    model=None if demo else environment().get('AIA_MODEL')
-    def calculate(overrides):
-        return recommend(base,profile,manual_count,history,bundle.discussion.channel_id,model,overrides)
-    initial=calculate({})
-    # Do not silently change the sample after the user has selected accounts. The
-    # preview fields are fixed for this run; the recommendation is still shown.
-    overrides={k:getattr(preview_cfg,k) for k in ('initial_comments','initial_reply_requests','retries')}
-    with st.expander('Advanced resource limits — optional overrides'):
-        st.caption('Unchecked settings are calculated from your objectives. Checked values stay fixed when objectives or profiles change. Uncheck to return to automatic configuration.')
-        cols=st.columns(2)
-        for i,field in enumerate(('followup_pages','followup_reply_requests')):
-            val=resource_override(field,getattr(initial,field),cols[i])
-            if val is not None: overrides[field]=val
-        # Use the depth overrides to recalculate dependent recommendations first.
-        # A widget interaction triggers a rerun before drawing these captions.
-        # Include already-active overrides so displayed automatic values match the
-        # final resolution (not merely the earlier preview/depth calculation).
-        known=dict(overrides)
-        for field in FIELDS:
-            if field not in known and st.session_state.get('aia4_override_'+field) and 'aia4_value_'+field in st.session_state:
-                known[field]=st.session_state['aia4_value_'+field]
-        try: interim=calculate(known)
-        except ValueError: interim=calculate(overrides)  # keep controls available to correct inconsistent choices
-        fields=[k for k in FIELDS if k not in (*overrides.keys(),'followup_pages','followup_reply_requests')]
-        for i,field in enumerate(fields):
-            val=resource_override(field,interim.configuration_trace['recommended'][field],cols[i%2])
-            if val is not None: overrides[field]=val
-        if not st.checkbox('Adaptively balance top-level and extra reply requests',value=True,key='aia4_adaptive_replies',
-            help='Reserve most collection for broad thread scans, increase reply share when extra reply pages produce useful matches, and release unused allocation when no broad scans remain.'):
-            overrides['adaptive_reply_allocation']=False
-        if st.checkbox('Override starting reply budget share',key='aia4_reply_share_override'):
-            overrides['reply_budget_share']=st.number_input('Initial reply share (percent)',5,80,30,key='aia4_reply_share')/100
-        costs={}
-        if st.checkbox('Configure estimated model costs',key='aia4_costs'):
-            costs['input_price']=st.number_input('Input price per million tokens (USD)',0.,1000.,0.,format='%.4f')
-            costs['output_price']=st.number_input('Output price per million tokens (USD)',0.,1000.,0.,format='%.4f')
-            if st.checkbox('Enable estimated spending allowance',key='aia4_spending'):
-                costs['spending_limit']=st.number_input('Estimated spending allowance (USD)',.01,1000.,1.)
-    settings=calculate(overrides)
-    trace=dict(settings.configuration_trace)
-    trace['origins']=dict(trace['origins'])
-    for k in ('initial_comments','initial_reply_requests','retries'):
-        trace['origins'][k]='manual preview override' if k in preview_overrides else 'fixed by preview'
-    trace['preview_collection_requests']=usage['collection_requests']
-    trace['preview_elapsed_seconds']=usage.get('elapsed_seconds',0)
-    trace['overrides']=sorted(set(trace['overrides'])-({'initial_comments','initial_reply_requests','retries'}-set(preview_overrides)))
-    settings=Settings.model_validate({**settings.model_dump(),**costs,'configuration_trace':trace})
-    st.subheader('Calculated investigation budget')
-    if demo: st.caption('Offline demo; no paid API usage. Estimates describe an equivalent live plan.')
-    n=trace['comparable_reports']
-    st.caption(f"{'Calibrated using '+str(n)+' comparable live report(s)' if n else 'Cold-start estimates; no comparable live reports'} · {trace['planned_followup_videos']} planned follow-up videos · ~{trace['estimated_collection_requests_per_video']:.2f} collection requests/video. Estimates are not evidence guarantees.")
-    metrics=st.columns(4)
-    for col,label,val in zip(metrics,['Collection requests','Search requests','Model requests','Time allowance'],[f'{settings.collection_limit:,}',settings.search_limit,settings.model_requests,f'{settings.timeout_seconds/60:.1f} min']): col.metric(label,val)
-    st.caption(f'Preview used {usage["collection_requests"]} collection requests; {max(0,settings.collection_limit-usage["collection_requests"]):,} remain. Up to {settings.max_videos-1} follow-up videos can be stored, and up to {settings.followup_pages*100:,} top-level threads can be scanned per video.')
-    st.caption(f'At comparable scanning cost, the approved collection allowance supports roughly {trace["estimated_affordable_videos"]} follow-up videos (not a guarantee).')
-    st.caption(f'Analysis protected: {settings.analysis_reserve} model requests, {settings.analysis_time_reserve/60:.1f} min, {settings.analysis_input_reserve:,} input and {settings.analysis_output_reserve:,} output tokens. Unused discovery resources remain available for analysis.')
-    st.progress(settings.analysis_time_reserve/settings.timeout_seconds,text='Protected portion of overall time for analysis')
-    st.caption('Objectives → search for videos → scan comment pages/replies → retain matches → analyze. Search, collection and model limits are independent; the first relevant exhausted limit can constrain a stage.')
-    if initial.initial_comments>settings.initial_comments:
-        st.info(f'The calculated initial sample is now {initial.initial_comments}, but the current preview has a {settings.initial_comments}-comment limit. To broaden candidate selection, increase the initial sample and preview again.')
-    if trace['capped']: st.warning('Some recommendations were capped by application limits. See resolved configuration for details.')
-    if n and trace['budget_limited_reports']: st.caption('Some calibration reports ended at a resource limit; estimates do not imply complete coverage or a predictable success rate.')
-    ceiling_hint=trace.get('candidate_ceiling_at_observed_rate')
-    if ceiling_hint and ceiling_hint>settings.maximum_candidates:
-        st.caption(f'At the previously observed automatic sufficiency rate, a ceiling around {ceiling_hint} could be considered. Deeper scans may instead qualify existing accounts. Your approved ceiling is unchanged.')
-    with st.expander('Application safeguards and resolved configuration'):
-        st.caption('These hard ceilings cannot be raised by the calculator or per-run overrides. Provider limits and the local daily safeguard also apply.')
-        st.json(HARD_LIMITS.as_dict(),expanded=False)
-        if not demo:
-            st.caption(f'Local daily YouTube ceilings (UTC): {DAILY_COLLECTION_LIMIT:,} collection and {DAILY_SEARCH_LIMIT} search attempts, shared by app previews and runs. These are not provider-reported remaining quota.')
-            try:
-                if Path('outputs/.aia_quota.sqlite3').exists(): st.json(DailyQuota('outputs/.aia_quota.sqlite3').snapshot(),expanded=False)
-            except Exception: st.warning('Local daily counter is unavailable.')
-        st.json(settings.model_dump(mode='json'),expanded=False)
-    return settings
-
+from aia.platforms.urls import video_id
+from aia.errors import AIAError
 
 def show_report(r):
     st.subheader('Investigation report')
     st.write(r['stop_reason'])
+    if r.get('completion_reason'):
+        st.caption('Discovery completion: '+r['completion_reason'].replace('_',' ')+' · Finalization: '+r.get('finalization_status','unknown').replace('_',' '))
+        with st.expander('Completion objectives and progress',expanded=True):
+            st.json({'approved':r.get('approved_completion_contract'),'progress':r.get('completion_progress'),'objectives_achieved':r.get('final_objectives_achieved'),'analysis':r.get('analysis_completion'),'finalization_status':r.get('finalization_status')},expanded=False)
+    if r.get('plan'):
+        with st.expander('Investigation strategy',expanded=True): st.json(r['plan'],expanded=False)
+    if r.get('strategy_decisions'):
+        with st.expander('Strategy decisions'): st.json(r['strategy_decisions'],expanded=False)
     if r.get('limiting_resources'): st.caption('Reached limits: '+', '.join(r['limiting_resources']))
     if r.get('usage',{}).get('discovery_stop'): st.caption('Discovery stopped because: '+r['usage']['discovery_stop'])
     for error in r['errors']:
@@ -164,7 +34,10 @@ def show_report(r):
     with tabs[0]:
         for item in r['outcomes']:
             with st.expander(item['account']['display_name']+' — '+item['status']):
-                st.write(f"{item['origin']} · {item['additional_comments']} additional comments · {item['additional_videos']} videos")
+                st.write(f"{'Included' if item['origin']=='user' else 'Agent-selected'} · {item['additional_comments']} additional comments · {item['additional_videos']} videos")
+                if 'qualifying' in item: st.caption(f"Qualifying findings: {item['qualifying']} · Assessment status: {item.get('analysis_status','not run')}")
+                if item.get('specialist_reviews'):
+                    st.write('Specialist evidence reviews');st.json(item['specialist_reviews'],expanded=False)
                 if item.get('assessment'):
                     st.text(item['assessment']['summary'])
                     for finding in item['assessment']['findings']:
@@ -174,7 +47,7 @@ def show_report(r):
                 if item['errors']:
                     st.write(item['errors'])
                 if 'shared_discovery' in r:
-                    st.caption('Shared discovery step numbers: '+', '.join(str(i+1) for i in item['discovery']))
+                    st.caption('See shared discovery history for coverage and operation details.')
                     if item.get('final_additional_comments',item['additional_comments'])!=item['additional_comments']:
                         st.caption(f"Final shared evidence: {item['final_additional_comments']} comments across {item['final_additional_videos']} videos.")
                 else:
@@ -188,7 +61,7 @@ def show_report(r):
         else:
             st.info('No completed collective assessment.')
         st.json(r['participation'],expanded=False)
-        st.subheader('Observed direct replies')
+        st.subheader('Observed reply-to-thread relationships')
         st.dataframe(r.get('reply_interactions',[]),hide_index=True)
     with tabs[2]:
         st.dataframe([{'Video':x['video']['title'],'Mode':'Follow-up scan' if 'examined' in x else 'Sample',
@@ -211,33 +84,70 @@ def show_report(r):
         st.dataframe(rows,hide_index=True,column_config={'Link':st.column_config.LinkColumn('Source')})
     with tabs[4]:
         st.json(r['usage'])
-        if r['settings'].get('configuration_trace'):
-            with st.expander('How the budget was calculated'): st.json(r['settings']['configuration_trace'])
+        if r.get('tuning_metrics'):
+            with st.expander('Live-run tuning measurements',expanded=True):st.json(r['tuning_metrics'],expanded=False)
+        if r.get('progress_log'):
+            with st.expander('Objective progress and operation resource deltas'):st.json(r['progress_log'],expanded=False)
+        with st.expander('Approved settings and resource limits'): st.json(r['settings'],expanded=False)
     a,b=st.columns(2)
     a.download_button('Download JSON',json_report(r),'investigation.json','application/json')
     b.download_button('Download HTML',html_report(r),'investigation.html','text/html')
 
 
+def show_approval(journal,worker):
+    data=journal.get('approval')
+    if not data:return
+    p,c=data['plan'],data['contract']
+    st.subheader('Review investigation strategy')
+    st.write(p['objective'])
+    st.caption('No follow-up collection is performed until approved. Time spent reviewing does not consume the execution time allowance.')
+    st.write('Methods: '+', '.join(p['methods'])+' · Scope: '+p['scope'])
+    st.write(p['rationale']); st.write(p['coverage_goal'])
+    st.write('Evidence criteria: '+p['evidence_criteria'])
+    st.write('Qualifying criteria: '+p['qualifying_criteria'])
+    st.caption('Completion mode: '+c['mode'].replace('_',' ')+' · '+('Full accessible discussions' if c['full_coverage'] else 'Progressive coverage'))
+    with st.expander('Full strategy'):st.json(p,expanded=False)
+    with st.form('aia_approval_'+worker.id):
+        values={}
+        if c['mode']!='original_only':
+            cols=st.columns(2)
+            values['discussion_target']=cols[0].number_input('Discussion coverage target',1,5000,c['discussion_target'])
+            values['minimum_additional_comments']=cols[1].number_input('Minimum additional comments per account',0,10000,c['minimum_additional_comments'])
+            values['minimum_additional_videos']=cols[0].number_input('Minimum additional videos per account',0,5000,c['minimum_additional_videos'])
+            if c['search_topics']:
+                values['search_topics']=cols[1].number_input('Distinct topical queries to explore',1,100,c['search_topics'])
+                values['search_pages_per_topic']=cols[0].number_input('Result pages per topical query',1,50,c['search_pages_per_topic'])
+        st.caption('Numerical floors supplement the specialist evidence criteria; they do not establish a qualifying finding.')
+        if st.form_submit_button('Approve strategy and continue',type='primary'):
+            try:worker.approve(values);st.success('Strategy approved.')
+            except (ValueError,AIAError) as exc:st.error(str(exc))
+
+
 def dashboard(journal,worker=None):
     status=journal.get('status','unknown')
     st.subheader('Investigation activity')
-    st.write('Status: '+status)
-    if worker and status in {'created','running'} and st.button('Cancel investigation'):
+    st.write('Status: '+status.replace('_',' '))
+    if worker and status in {'created','running','awaiting_approval'} and st.button('Cancel investigation'):
         worker.cancel()
+    if status=='awaiting_approval' and worker:
+        show_approval(journal,worker)
     events=journal.events(200)
     report=journal.get('report')
     usage=events[-1]['usage'] if events else (report['usage'] if report else {})
     cfg=journal.get('settings',{})
     metrics=st.columns(4)
-    for c,(key,title,limit) in zip(metrics,[('search_requests','Search requests','search_limit'),('collection_requests','Collection requests','collection_limit'),('model_requests','Model requests','model_requests'),('elapsed_seconds','Elapsed seconds','timeout_seconds')]):
-        c.metric(title,f"{usage.get(key,0)} / {cfg.get(limit,'—')}")
+    for c,(key,title,limit) in zip(metrics,[('search_requests','Search requests','search_limit'),('collection_requests','Collection requests','collection_limit'),('model_requests','Model requests','model_requests'),('elapsed_seconds','Elapsed minutes','timeout_seconds')]):
+        c.metric(title,f"{usage.get(key,0)/60:.1f} / {cfg.get(limit,0)/60:.1f}" if key=='elapsed_seconds' else f"{usage.get(key,0)} / {cfg.get(limit,'—')}")
     if usage.get('phase'): st.caption('Current phase: '+usage['phase'])
     if report:
         metrics=st.columns(4)
-        metrics[0].metric('Automatic sufficient',f"{report['automatic_sufficient']} / {cfg['automatic_target']}")
+        metrics[0].metric('Agent-selected target met',f"{report.get('agent_selected_target_met',report['automatic_sufficient'])} / {cfg['automatic_target']}")
         metrics[1].metric('Candidates attempted',f"{report['automatic_attempted']} / {cfg['maximum_candidates']}")
         metrics[2].metric('Replacements',report['replacements'])
-        metrics[3].metric('User selected with evidence',sum(x['origin']=='user' and x['status']=='sufficient' for x in report['outcomes']))
+        metrics[3].metric('Included with sufficient evidence',sum(x['origin']=='user' and x['status']=='sufficient' for x in report['outcomes']))
+        progress=report.get('completion_progress',{})
+        if progress.get('mode') and progress.get('discussion_target'):
+            st.caption(f"Discussion coverage: {len(progress.get('terminal_video_ids',[]))} / {progress['discussion_target']} attempted to a terminal state · {len(progress.get('complete_video_ids',[]))} complete")
         coverage=report.get('coverage',[])
         scans=[x for x in coverage if 'examined' in x]
         # Live page events may be newer than the most recent full report checkpoint.
@@ -268,82 +178,159 @@ def dashboard(journal,worker=None):
 
 live_dashboard=st.fragment(run_every=1.0)(dashboard)
 
+
+def resource_form():
+    defaults=Settings(video_url='demo')
+    with st.expander('Advanced resource limits',expanded=False):
+        st.caption('Independent safety allowances for one run, not completion criteria. They can still interrupt an investigation. Changing depth or objectives does not change them. Provider quotas still apply.')
+        fields=[('collection_limit','YouTube collection requests',1,HARD_LIMITS.collection_limit),
+                ('search_limit','YouTube search requests',0,HARD_LIMITS.search_limit),
+                ('daily_collection_limit','Local daily collection allowance',0,100000),
+                ('daily_search_limit','Local daily search allowance',0,10000),
+                ('initial_comments','Initial discussion sample',1,10000),
+                ('initial_reply_requests','Initial extra reply requests',0,1000),
+                ('followup_pages','Top-level pages per video',1,10000),
+                ('followup_reply_requests','Extra reply requests per video',0,10000),
+                ('scan_batch_pages','Top-level pages per visit',1,100),
+                ('search_results','Results per search request',1,50),
+                ('max_videos','Maximum visited video bundles',1,HARD_LIMITS.max_videos),
+                ('max_evidence','Maximum retained evidence records',500,HARD_LIMITS.max_evidence),
+                ('model_requests','Model requests',1,HARD_LIMITS.model_requests),
+                ('input_tokens','Input tokens',5000,HARD_LIMITS.input_tokens),
+                ('output_tokens','Output tokens',512,HARD_LIMITS.output_tokens),
+                ('max_output_tokens','Maximum output tokens per response',256,HARD_LIMITS.max_output_tokens),
+                ('context_chars','Maximum prepared context characters',3000,HARD_LIMITS.context_chars),
+                ('agent_turns','SDK turns per agent execution',1,500),
+                ('analysis_reserve','Protected analysis model requests',0,5000),
+                ('analysis_input_reserve','Protected analysis input tokens',0,20000000),
+                ('analysis_output_reserve','Protected analysis output tokens',0,10000000),
+                ('retries','Additional YouTube retry attempts',0,HARD_LIMITS.retries)]
+        cols=st.columns(2); values={}
+        for i,(field,label,lo,hi) in enumerate(fields):
+            values[field]=cols[i%2].number_input(label,lo,hi,int(getattr(defaults,field)),key='aia5_limit_'+field)
+        for i,(field,label,lo,hi) in enumerate([('timeout_seconds','Total investigation time (minutes)',1,1440),('analysis_time_reserve','Protected analysis time (minutes)',0,240),('model_timeout_seconds','Model request timeout (minutes)',1,30)]):
+            values[field]=60*cols[i%2].number_input(label,lo,hi,int(getattr(defaults,field)/60),key='aia5_limit_'+field)
+        st.caption('The initial sample and retry settings affect the loaded discussion. Reload the video if these are changed.')
+        values['web_verification']=st.checkbox('Allow factual specialist to research claims on the web',value=True,key='aia5_web',help='Hosted web-search fees are separate from model token charges.')
+        st.write('Model configuration')
+        st.caption('Blank roles inherit AIA_MODEL from .env. Choose a stronger strategist model if available in your OpenAI account.')
+        for i,role in enumerate(('strategist','manager','content','factual','patterns','individual','collective')):
+            values[role+'_model']=cols[i%2].text_input(role.capitalize()+' model',key='aia5_model_'+role).strip()
+        if st.checkbox('Set estimated token spending limit',key='aia5_cost'):
+            values['input_price']=st.number_input('Input price (USD per million tokens)',min_value=0.0,value=0.0,step=0.01)
+            values['output_price']=st.number_input('Output price (USD per million tokens)',min_value=0.0,value=0.0,step=0.01)
+            values['spending_limit']=st.number_input('Maximum estimated token spending (USD)',min_value=0.01,value=10.0)
+            st.caption('Disable hosted web verification for this token-only cap. Different models may have different prices; estimates use your supplied rates.')
+        st.caption('Local daily counters use Pacific quota days. Configure allowances to match your actual project; provider quotas remain authoritative.')
+        if Path('outputs/.aia_quota_pacific.sqlite3').exists():
+            try:st.json(DailyQuota('outputs/.aia_quota_pacific.sqlite3',values['daily_search_limit'],values['daily_collection_limit']).snapshot(),expanded=False)
+            except Exception:st.warning('Local daily usage unavailable.')
+    return values
+
+
 def main():
     st.set_page_config(page_title='AIA — Investigation workspace',layout='wide')
     st.title('Authenticity Investigation Agent')
     worker=st.session_state.get('worker')
-    if worker and worker.journal.get('status') in {'created','running'}:
-        live_dashboard(worker.journal,worker)
-        return
+    if worker and worker.journal.get('status') in {'created','running','awaiting_approval'}:
+        live_dashboard(worker.journal,worker);return
     if worker and st.session_state.get('running_view'):
-        st.session_state['running_view']=False
-        st.session_state['switch_to_report']=True
-    if st.session_state.pop('switch_to_report',False):
-        st.session_state['workspace']='Current / previous investigation'
+        st.session_state['running_view']=False;st.session_state['switch_to_report']=True
+    if st.session_state.pop('switch_to_report',False):st.session_state['workspace']='Current / previous investigation'
     current=st.sidebar.radio('Workspace',['New investigation','Current / previous investigation'],key='workspace')
     if current=='Current / previous investigation':
         paths=sorted(Path('outputs').glob('*/investigation.sqlite3'),key=lambda p:p.stat().st_mtime,reverse=True)
         if paths:
             path=st.selectbox('Saved investigation',paths,format_func=lambda p:p.parent.name)
-            if st.button('Open saved investigation'):
-                st.session_state['saved_path']=str(path)
-            if st.session_state.get('saved_path'):
-                saved=st.session_state['saved_path']
-                dashboard(Journal(saved),worker if worker and str(worker.journal.path)==saved else None)
-            elif worker:
-                dashboard(worker.journal,worker)
-        else:
-            st.info('No saved investigations.')
+            if st.button('Open saved investigation'):st.session_state['saved_path']=str(path)
+            saved=st.session_state.get('saved_path')
+            if saved:dashboard(Journal(saved),worker if worker and str(worker.journal.path)==saved else None)
+            elif worker:dashboard(worker.journal,worker)
+        else:st.info('No saved investigations.')
         return
-    demo=st.checkbox('Offline fictional demo',value=True)
-    url='demo' if demo else st.text_input('YouTube video URL')
-    try:
-        base,profile=objectives_form(url)
-        settings,preview_overrides=preview_settings(base,profile)
-    except ValueError as exc:
-        st.error(str(exc));return
-    signature=(demo,url,settings.initial_comments,settings.initial_reply_requests,settings.retries)
-    if st.button('Preview discussion',disabled=not url):
+    url=st.text_input('YouTube video URL',placeholder='https://www.youtube.com/watch?v=...')
+    load=st.button('Load video',disabled=not url.strip())
+    saved=st.session_state.get('loaded_video')
+    # Clear stale selections on URL changes, including when the user returns to a previous URL.
+    if saved and saved[0]!=url:
+        st.session_state.pop('loaded_video',None);saved=None
+        for key in list(st.session_state):
+            if key.startswith('aia5_selection_'):del st.session_state[key]
+    if load:
         try:
-            with st.spinner('Loading initial sample...'):
-                bundle,usage=asyncio.run(preview(settings,demo))
-            st.session_state['preview']=(signature,bundle,usage)
-        except Exception as exc:
-            from aia.errors import AIAError
-            st.error(str(exc) if isinstance(exc,AIAError) else f'Preview failed ({type(exc).__name__})')
-    saved=st.session_state.get('preview')
-    if not saved or saved[0]!=signature:
-        st.info('Preview the discussion before selecting comments and starting.')
-        return
-    _,bundle,usage=saved
-    st.subheader('Original discussion')
-    st.text(bundle.discussion.title)
-    st.caption(f'{len(bundle.comments)} sampled comments; {usage["collection_requests"]} collection requests used in preview.')
-    if bundle.limitations:
-        st.caption('; '.join(bundle.limitations))
-    comments={c.key:c for c in bundle.comments if c.author}
-    selected=st.multiselect('Optional comments to investigate',list(comments),format_func=lambda k:f'{comments[k].author.display_name} · {comments[k].score or 0} likes · {comments[k].text[:140]}',max_selections=50,key='select_'+bundle.discussion.native_id)
-    accounts={c.author.key:c.author for c in comments.values()}
-    account_selection=st.multiselect('Optional accounts from initial sample',list(accounts),format_func=lambda k:accounts[k].display_name+' · '+k,max_selections=50,key='accounts_'+bundle.discussion.native_id)
-    manual_count=len(set(account_selection)|{comments[k].author.key for k in selected})
-    base=Settings.model_validate({**base.model_dump(),'selected_comments':tuple(selected),'selected_accounts':tuple(account_selection)})
+            # Read already chosen advanced settings without rendering the advanced section above the URL.
+            base=Settings(video_url=url,**{f:st.session_state['aia5_limit_'+f] for f in ('initial_comments','initial_reply_requests','retries','collection_limit','daily_collection_limit','daily_search_limit') if 'aia5_limit_'+f in st.session_state})
+            with st.spinner('Loading video information and discussion...'):
+                bundle,usage=asyncio.run(preview(base,False))
+            saved=(url,bundle,usage,base.initial_comments,base.initial_reply_requests,base.retries)
+            st.session_state['loaded_video']=saved
+            for key in list(st.session_state):
+                if key.startswith('aia5_selection_'):del st.session_state[key]
+        except Exception as exc:st.error(str(exc) if isinstance(exc,(AIAError,ValueError)) else f'Video loading failed ({type(exc).__name__})')
+    if not saved:
+        st.info('Load a video to begin the investigation.')
+        resource_form();return
+    _,bundle,usage,loaded_comments,loaded_replies,loaded_retries=saved
+    d=bundle.discussion
+    c1,c2=st.columns([1,3])
+    thumb=d.thumbnail_url
+    if thumb and urlsplit(thumb).scheme=='https' and urlsplit(thumb).hostname in {'i.ytimg.com','img.youtube.com'}:c1.image(thumb,use_container_width=True)
+    c2.subheader(d.title);c2.write(d.community or 'Channel unavailable')
+    c2.caption('Uploaded '+(d.published_at.strftime('%Y-%m-%d %H:%M UTC') if d.published_at else '—'))
+    c2.caption(f'{d.comment_count:,} comments' if d.comment_count is not None else 'Comment count unavailable')
+    c2.caption(f'{d.like_count:,} likes' if d.like_count is not None else 'Like count unavailable')
+    st.caption(f'{len(bundle.comments)} discussion comments loaded · {usage["collection_requests"]} collection requests used')
+    if bundle.limitations:st.caption('; '.join(bundle.limitations))
+    guidance=st.text_area('What do you want to find?',placeholder='Investigate whether accounts participating in this discussion repeatedly promote the same claims across previous videos published by this channel.',max_chars=20000,height=130)
+    st.subheader('Include in the investigation')
+    st.caption('Optional: select accounts and comments that must be considered.')
+    comments={c.key:c for c in bundle.comments}; identified={k:c for k,c in comments.items() if c.author}
+    accounts={c.author.key:c.author for c in identified.values()}
+    fmt_account=lambda k:accounts[k].display_name+' · '+k
+    fmt_comment=lambda k:f'{comments[k].author.display_name if comments[k].author else "Unknown author"} · {comments[k].score or 0} likes · {comments[k].text[:160]}'
+    selected_accounts=st.multiselect('Accounts to include',list(accounts),format_func=fmt_account,max_selections=100,key='aia5_selection_accounts')
+    selected_comments=st.multiselect('Comments to include',list(identified),format_func=fmt_comment,max_selections=100,key='aia5_selection_comments',help='Only comments with stable author IDs can be used to include an account.')
+    st.subheader('Exclude from the investigation')
+    excluded_accounts=st.multiselect('Accounts to exclude',list(accounts),format_func=fmt_account,key='aia5_selection_ex_accounts')
+    excluded_comments=st.multiselect('Comments to exclude',list(comments),format_func=fmt_comment,key='aia5_selection_ex_comments')
+    st.subheader('Agent-selected accounts')
+    a,b=st.columns(2)
+    target=a.number_input('Target accounts',0,100,10,help='Number of agent-selected accounts to meet the strategy-defined target.')
+    maximum=b.number_input('Maximum accounts to consider',0,HARD_LIMITS.maximum_candidates,20,help='Includes replacements; does not count explicitly included accounts.')
+    priority=st.radio('Account selection priority',['Most likes','Relevance order'],index=1,horizontal=True)
+    effort=st.selectbox('Included account investigation effort',['Standard','Extended','Maximum'],index=1,help='The strategy defines appropriate coverage and stopping criteria for the selected effort.')
+    st.subheader('Investigation depth')
+    profile=st.radio('Depth profile',['Quick','Balanced','Thorough'],index=1,horizontal=True).lower()
+    defaults=PROFILES[profile]
+    st.caption(f"Starting objective: {defaults['discussion_target']} discussions · {defaults['search_topics']} topical queries · {defaults['search_pages_per_topic']} result pages per query (when search applies).")
+    objective_values={'depth_profile':profile}
+    if st.checkbox('Customize investigation objectives'):
+        a,b=st.columns(2)
+        objective_values['discussion_target']=a.number_input('Discussion coverage target',1,5000,defaults['discussion_target'],key='coverage_'+profile)
+        objective_values['search_topics']=b.number_input('Distinct topical queries to explore',1,100,defaults['search_topics'],key='topics_'+profile)
+        objective_values['search_pages_per_topic']=a.number_input('Result pages per topical query',1,50,defaults['search_pages_per_topic'],key='pages_'+profile)
+        if st.checkbox('Set numerical evidence floors (if applicable)'):
+            objective_values['minimum_additional_comments']=a.number_input('Minimum additional comments per account',0,10000,0)
+            objective_values['minimum_additional_videos']=b.number_input('Minimum additional videos per account',0,5000,0)
+    st.caption('The strategist selects applicable criteria and can propose a different coverage window based on your objective. Resource limits are independent.')
+    review_strategy=st.checkbox('Review strategy before follow-up collection',value=True)
+    limits=resource_form()
     try:
-        settings=resolved_form(base,profile,bundle,usage,settings,preview_overrides,manual_count,demo)
-    except ValueError as exc:
-        st.error(str(exc));return
-    for note in configuration_notes(settings): st.warning(note)
-    budget_too_low=usage['collection_requests']>=settings.collection_limit or usage['search_requests']>settings.search_limit
-    if budget_too_low: st.error('Approved collection budget must leave room beyond the already-used preview requests.')
-    if st.button('Start investigation',type='primary',disabled=budget_too_low or not (settings.automatic_target or selected or account_selection)):
+        settings=Settings(video_url=url,instructions=guidance,selected_accounts=tuple(selected_accounts),selected_comments=tuple(selected_comments),
+            excluded_accounts=tuple(excluded_accounts),excluded_comments=tuple(excluded_comments),automatic_target=target,maximum_candidates=maximum,
+            ranking='score' if priority=='Most likes' else 'rank',included_effort=effort.lower(),**objective_values,**limits)
+        from aia.selection import candidates
+        manual,pool=candidates(bundle,settings)
+    except (ValueError,AIAError) as exc:st.error(str(exc));return
+    for note in configuration_notes(settings):st.warning(note)
+    reload_needed=(settings.initial_comments,settings.initial_reply_requests,settings.retries)!=(loaded_comments,loaded_replies,loaded_retries)
+    if reload_needed:st.warning('Initial discussion settings changed. Load the video again before starting.')
+    if usage['collection_requests']>=settings.collection_limit:st.warning('Collection allowance must leave room beyond loading the video.')
+    if target and not pool:st.warning('No eligible agent-selected candidates remain in the loaded discussion.')
+    ready=bool(guidance.strip() and (manual or (target and pool)) and not reload_needed and usage['collection_requests']<settings.collection_limit)
+    if st.button('Plan investigation' if review_strategy else 'Start investigation',type='primary',disabled=not ready):
         try:
-            worker=Worker(settings,demo,bundle,usage)
-            st.session_state['worker']=worker
-            st.session_state['running_view']=True
-            st.session_state['saved_path']=str(worker.journal.path)
-            worker.start()
-            st.rerun()
-        except Exception as exc:
-            from aia.errors import AIAError
-            st.error(str(exc) if isinstance(exc,AIAError) else f'Could not start investigation ({type(exc).__name__})')
-    if worker and worker.journal.get('report'):
-        st.caption('The last report is available in Current / previous investigation.')
+            worker=Worker(settings,False,bundle,usage,review_strategy=review_strategy)
+            st.session_state['worker']=worker;st.session_state['running_view']=True
+            st.session_state['saved_path']=str(worker.journal.path);worker.start();st.rerun()
+        except Exception as exc:st.error(str(exc) if isinstance(exc,AIAError) else f'Could not start investigation ({type(exc).__name__})')

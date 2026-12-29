@@ -18,7 +18,7 @@ def metrics(report):
     original=report.get('original') or {}
     keys={o['key'] for o in outcomes}
     additional={e['evidence_id'] for e in report['evidence'] if e['comment']['discussion_id']!=original.get('native_id') and e['comment'].get('author') and 'youtube:'+e['comment']['author']['native_id'] in keys}
-    return {'attempted':len(outcomes),'sufficient':sum(o['status']=='sufficient' for o in outcomes),
+    result={'attempted':len(outcomes),'sufficient':sum(o['status']=='sufficient' for o in outcomes),
             'completed_individual':sum(o.get('analysis_status')=='complete' for o in outcomes),
             'collective_completed':report.get('collective') is not None,
             'additional_evidence_count':len(additional),'logical_searches':sum('query' in h for h in history),
@@ -32,9 +32,13 @@ def metrics(report):
             'followup_reply_pages':sum(b.get('reply_pages',0) for b in report['coverage']),
             **{k:usage.get(k,0) for k in ('search_requests','collection_requests','model_requests','input_tokens','output_tokens','tool_calls','elapsed_seconds')}}
 
+    if report.get('schema_version',0)>=6:
+        result.update(completion_reason=report['completion_reason'],final_objectives_achieved=report['final_objectives_achieved'],finalization_status=report['finalization_status'],approved_completion_contract=report['approved_completion_contract'],tuning_metrics=report['tuning_metrics'])
+    return result
+
 
 def fixture_benchmark():
-    source=Demo(); s=Settings(video_url='demo')
+    source=Demo(); s=Settings(video_url='demo',automatic_target=5,maximum_candidates=10)
     e=Investigation(s,source,Baseline(),Resources(s)); report=asyncio.run(e.execute(source.original))
     targets={o['key'] for o in report['outcomes']}
     expected={c.key for b in source.bundles.values() if b.discussion.native_id!=source.original for c in b.comments if c.account_key in targets}
@@ -50,7 +54,7 @@ def fixture_benchmark():
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     group=parser.add_mutually_exclusive_group()
-    group.add_argument('--report',type=Path,help='Summarize an existing v2/v3/v4-schema JSON report without new API calls')
+    group.add_argument('--report',type=Path,help='Summarize an existing investigation JSON report without new API calls')
     group.add_argument('--scanner',action='store_true',help='Compare fixed sample with a fictional 2,000-comment paginated scan')
     args=parser.parse_args()
     if args.scanner:

@@ -11,7 +11,7 @@ from contextlib import contextmanager
 import httpx
 from dotenv import load_dotenv
 from aia.agents.engine import Baseline
-from aia.errors import ConfigurationError
+from aia.errors import ConfigurationError, CollectionError, BudgetExceeded
 from aia.orchestrator import Investigation
 from aia.platforms.demo import Demo
 from aia.platforms.http import JsonClient
@@ -65,30 +65,36 @@ async def preview(settings,demo=False,root='outputs'):
     env=environment()
     if not env['YOUTUBE_API_KEY']:
         raise ConfigurationError('Set YOUTUBE_API_KEY in .env')
-    resources.daily_quota=DailyQuota(Path(root)/'.aia_quota.sqlite3')
+    resources.daily_quota=DailyQuota(Path(root)/'.aia_quota_pacific.sqlite3',settings.daily_search_limit,settings.daily_collection_limit)
     async with httpx.AsyncClient(timeout=20,trust_env=False) as http:
         source=YouTube(JsonClient(http,resources,env['YOUTUBE_API_KEY']))
-        async with asyncio.timeout(min(settings.timeout_seconds,120)):
-            bundle=await source.sample(video_id(settings.video_url),settings.initial_comments,settings.initial_reply_requests)
+        async with asyncio.timeout(settings.timeout_seconds):
+            identifier=video_id(settings.video_url)
+            discussion=await source.discussion(identifier)
+            try:bundle=await source.sample(identifier,settings.initial_comments,settings.initial_reply_requests)
+            except (CollectionError,BudgetExceeded) as exc:
+                from aia.models import DiscussionBundle
+                bundle=DiscussionBundle(discussion=discussion,comments=(),complete=False,limitations=(str(exc),))
     return bundle,resources.snapshot()
 
 
-async def execute(settings,journal,resources,demo=False,preview_bundle=None):
+async def execute(settings,journal,resources,demo=False,preview_bundle=None,approve_plan=None):
     backend=None
     try:
         if demo:
             source=Demo()
             backend=Baseline()
-            engine=Investigation(settings,source,backend,resources,journal.event,lambda r:journal.set('report',r))
+            engine=Investigation(settings,source,backend,resources,journal.event,lambda r:journal.set('report',r),approve_plan=approve_plan)
             return await engine.execute(source.original,preview_bundle)
         env=environment()
+        if not settings.instructions.strip(): raise ConfigurationError('What do you want to find? is required')
         if not all(env.values()):
             raise ConfigurationError('Set OPENAI_API_KEY, YOUTUBE_API_KEY and AIA_MODEL in .env')
         from aia.agents.openai_backend import OpenAIBackend
         backend=OpenAIBackend(env['AIA_MODEL'],env['OPENAI_API_KEY'],settings)
         async with httpx.AsyncClient(timeout=20,trust_env=False) as http:
             source=YouTube(JsonClient(http,resources,env['YOUTUBE_API_KEY']))
-            engine=Investigation(settings,source,backend,resources,journal.event,lambda r:journal.set('report',r))
+            engine=Investigation(settings,source,backend,resources,journal.event,lambda r:journal.set('report',r),approve_plan=approve_plan)
             return await engine.execute(video_id(settings.video_url),preview_bundle)
     finally:
         if backend and hasattr(backend,'close'):
@@ -96,14 +102,17 @@ async def execute(settings,journal,resources,demo=False,preview_bundle=None):
 
 
 class Worker:
-    def __init__(self,settings,demo=False,preview_bundle=None,preview_usage=None,root='outputs'):
+    def __init__(self,settings,demo=False,preview_bundle=None,preview_usage=None,root='outputs',review_strategy=False):
+        if not demo and not settings.instructions.strip(): raise ConfigurationError('What do you want to find? is required')
         self.id=uuid.uuid4().hex
         self.journal=Journal(Path(root)/self.id/'investigation.sqlite3')
         self.resources=Resources(settings)
-        if not demo: self.resources.daily_quota=DailyQuota(Path(root)/'.aia_quota.sqlite3')
+        if not demo: self.resources.daily_quota=DailyQuota(Path(root)/'.aia_quota_pacific.sqlite3',settings.daily_search_limit,settings.daily_collection_limit)
         self.loop=None
         self.task=None
         self.thread=None
+        self.review_strategy=review_strategy
+        self.approval_lock=threading.Lock(); self.approval_value=None; self.approval_contract=None
         if preview_usage:
             if preview_usage['collection_requests']>settings.collection_limit or preview_usage['search_requests']>settings.search_limit:
                 raise ConfigurationError('Approved investigation budget is below already-used preview requests')
@@ -115,6 +124,38 @@ class Worker:
         self.journal.set('status','created')
         if preview_usage: self.journal.set('preview_usage',preview_usage)
         self.journal.set('settings',settings.model_dump(mode='json'))
+    async def await_approval(self,plan,contract):
+        with self.approval_lock:
+            self.approval_contract=contract
+            self.approval_value=None
+        self.journal.set('approval',{'plan':plan.model_dump(mode='json'),'contract':contract.model_dump(mode='json')})
+        self.journal.set('status','awaiting_approval')
+        try:
+            while not self.resources.cancelled.is_set():
+                with self.approval_lock:
+                    value=self.approval_value
+                if value is not None:
+                    self.journal.set('approval_accepted',value.model_dump(mode='json'))
+                    self.journal.set('status','running')
+                    return value
+                await asyncio.sleep(.2)
+            raise asyncio.CancelledError()
+        finally:
+            with self.approval_lock:self.approval_contract=None
+
+    def approve(self,values):
+        from aia.completion import CompletionContract
+        with self.approval_lock:
+            if self.approval_contract is None or self.approval_value is not None:
+                raise ConfigurationError('There is no pending strategy approval')
+            original=self.approval_contract
+            allowed={'discussion_target','search_topics','search_pages_per_topic','minimum_additional_comments','minimum_additional_videos'}
+            if not set(values)<=allowed:raise ConfigurationError('Only completion objectives may be edited at approval')
+            proposed=CompletionContract.model_validate({**original.model_dump(),**values})
+            if bool(proposed.search_topics)!=bool(original.search_topics) or bool(proposed.search_pages_per_topic)!=bool(original.search_pages_per_topic):
+                raise ConfigurationError('Cannot enable or disable discovery methods at approval')
+            self.approval_value=proposed
+
     def start(self):
         if self.thread is not None:
             raise RuntimeError('Worker already started')
@@ -137,7 +178,7 @@ class Worker:
             if self.resources.cancelled.is_set():
                 self.journal.set('status','cancelled')
                 return
-            result=await execute(self.settings,self.journal,self.resources,self.demo,self.preview)
+            result=await execute(self.settings,self.journal,self.resources,self.demo,self.preview,self.await_approval if self.review_strategy else None)
             self.journal.set('report',result)
             self.journal.set('status','cancelled' if self.resources.cancelled.is_set() else 'finished')
         try:

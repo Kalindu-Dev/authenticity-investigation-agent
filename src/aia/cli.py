@@ -15,7 +15,7 @@ def main():
     parser.add_argument('command',choices=['demo'])
     parser.add_argument('--output',default='outputs/demo')
     args=parser.parse_args()
-    s=Settings(video_url='demo')
+    s=Settings(video_url='demo',automatic_target=5,maximum_candidates=10)
     e=Investigation(s,Demo(),Baseline(),Resources(s))
     report=asyncio.run(e.execute('demo-original'))
     path=Path(args.output);path.mkdir(parents=True,exist_ok=True)
