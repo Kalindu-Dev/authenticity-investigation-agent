@@ -1,4 +1,4 @@
-"""Shared discovery passes with progressive breadth and depth, not per-account resampling."""
+"""Shared resumable collection operations chosen by the investigation strategy."""
 import re
 from collections import Counter
 from aia.errors import AIAError, BudgetExceeded, CollectionError
@@ -12,39 +12,54 @@ def query_key(query):
 class SharedDiscovery:
     def __init__(self, engine):
         self.e=engine
-        self.history=[]; self.queries=set(); self.offered={}; self.groups=[]
+        self.history=[]; self.queries=set(); self.search_tokens={}; self.search_seen_tokens={}; self.search_texts={}; self.search_pages={}; self.offered={}; self.groups=[]
         self.failed=set(); self.excluded=set(); self.coverage={}; self.uploads_done=False
-        self.pending_queries=[]; self.priority=[]; self.linked=[]; self.pass_number=0
-        self.last_refinement_signature=None
+        self.priority=[]; self.linked=[]; self.pass_number=0
+        self.upload_count=0; self.upload_ids=[]; self.upload_limitations=[]
 
     def record(self, entry):
         self.history.append({'pass':self.pass_number,**entry})
         self.e.checkpoint(self.e.report())
 
-    def seed(self):
-        self.pending_queries.extend(q[:250] for q in self.e.plan.queries)
-        if self.e.source.synthetic: return
-        # Only explicit YouTube video links from the original description, never arbitrary URLs.
+    def seed_links(self):
+        if self.e.source.synthetic: return []
         desc=self.e.original.discussion.description
-        self.linked=list(dict.fromkeys(re.findall(r'https?://(?:www\.)?(?:youtu\.be/|youtube\.com/watch\?v=)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])',desc)))[:20]
-        self.offer([{'id':v,'title':'Linked from original description','description':''} for v in self.linked])
-        if self.linked: self.record({'strategy':'original description links','results':self.linked})
+        self.linked=list(dict.fromkeys(re.findall(r'https?://(?:www\.)?(?:youtu\.be/|youtube\.com/watch\?v=)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])',desc)))
+        ids=self.offer([{'id':v,'title':'Linked from original description','description':''} for v in self.linked])
+        self.record({'strategy':'original description links','results':ids})
+        return ids
 
-    async def search(self, query):
+    async def search(self, query, *, next_page=False):
         e=self.e; s=e.settings; key=query_key(query)
-        if not key or key in self.queries: return
-        self.queries.add(key); e.resources.tool_calls+=1
+        if not key or (not next_page and key in self.queries): return
+        if next_page:
+            query=self.search_texts[key]
+            page_token=self.search_tokens.pop(key)
+        else:
+            page_token=None; self.search_texts[key]=query
+        self.queries.add(key); self.search_pages[key]=self.search_pages.get(key,0)+1; e.resources.tool_calls+=1
         e.emit('discovery','tool_start','Search related videos',details={'query':query})
         d=e.original.discussion
-        kwargs={'channel_id':d.channel_id,'published_before':d.published_at.isoformat() if d.published_at else None} if s.search_scope=='original channel' and not e.source.synthetic else {}
+        kwargs={}
+        if not e.source.synthetic:
+            if e.plan.scope in {'original_prior','original_channel'}:kwargs['channel_id']=d.channel_id
+            if e.plan.scope in {'original_prior','all_prior'}:kwargs['published_before']=d.published_at.isoformat() if d.published_at else None
         try:
-            if kwargs and not d.channel_id: raise CollectionError('Original channel ID unavailable')
-            ids=self.offer(await e.source.search(query,s.search_results,**kwargs))
-            self.record({'query':query,'results':ids}); e.emit('discovery','tool_end',f'{len(ids)} related videos returned')
+            if ('channel_id' in kwargs and not d.channel_id) or ('published_before' in kwargs and not d.published_at): raise CollectionError('Original channel or publication metadata unavailable')
+            if hasattr(e.source,'search_page'):
+                rows,token=await e.source.search_page(query,s.search_results,**kwargs,page_token=page_token)
+                used=self.search_seen_tokens.setdefault(key,set())
+                if page_token:used.add(page_token)
+                if token and token not in used:self.search_tokens[key]=token
+                elif token:self.record({'query':query,'error':'Repeated search pagination token'})
+            else: rows=await e.source.search(query,s.search_results,**kwargs)
+            ids=self.offer(rows)
+            self.record({'query':query,'next_page':next_page,'more_pages':key in self.search_tokens,'results':ids}); e.emit('discovery','tool_end',f'{len(ids)} related videos returned')
         except BudgetExceeded as exc:
             self.record({'query':query,'error':str(exc)})
+            raise
         except AIAError as exc:
-            self.record({'query':query,'error':str(exc)}); e.emit('discovery','tool_error',str(exc))
+            self.record({'query':query,'error':str(exc)}); e.emit('discovery','tool_error',str(exc)); raise
 
     def offer(self, videos):
         ids=[]
@@ -76,36 +91,28 @@ class SharedDiscovery:
 
     def can_search(self):
         r,s=self.e.resources,self.e.settings
-        return len(self.e.store.bundles())<s.max_videos and r.search_requests<s.search_limit and not r.provider_search_blocked and not r.daily_search_blocked
+        return r.search_requests<s.search_limit and not r.provider_search_blocked and not r.daily_search_blocked
 
-    def top_work(self, vid):
-        c=self.coverage.get(vid)
-        return c is None or c.get('top_level_continuable',not c.get('top_level_exhausted',True))
-
-    def allocate_replies(self, choices):
-        c=list(self.coverage.values())
-        self.e.resources.allocate_replies(sum(x.get('top_level_pages',0) for x in c),
-            sum(x.get('top_level_matches',0)+x.get('embedded_reply_matches',0) for x in c),
-            sum(x.get('reply_successful_pages',0) for x in c),sum(x.get('extra_reply_matches',0) for x in c),
-            any(self.top_work(v) for v in choices))
-
-    def has_queries(self):
-        return any(query_key(q) and query_key(q) not in self.queries for q in self.pending_queries)
-
-    def can_upload(self):
-        e=self.e
-        return len(e.store.bundles())<e.settings.max_videos and not self.uploads_done and e.settings.search_scope=='original channel' and e.original.discussion.channel_id and hasattr(e.source,'uploads')
-
-    async def uploads(self):
-        if not self.can_upload(): return
-        e=self.e; self.uploads_done=True; e.resources.tool_calls+=1
-        e.emit('discovery','tool_start','List recent channel uploads')
+    async def uploads(self,limit):
+        e=self.e; e.resources.tool_calls+=1
+        e.emit('discovery','tool_start','Enumerate preceding channel uploads',details={'requested':limit})
+        if not hasattr(e.source,'prior_uploads'):
+            raise CollectionError('Source cannot enumerate preceding uploads')
+        self.upload_count=limit
         try:
-            ids=self.offer(await e.source.uploads(e.original.discussion.channel_id,min(50,e.settings.search_results*2)))
-            self.record({'strategy':'channel uploads','results':ids})
-            e.emit('discovery','tool_end',f'{len(ids)} uploads returned')
-        except AIAError as exc:
-            self.record({'strategy':'channel uploads','error':str(exc)})
+            rows,done,limitations=await e.source.prior_uploads(e.original.discussion,limit)
+        except (BudgetExceeded,CollectionError):
+            rows,done,limitations=e.source.prior_upload_results(e.original.discussion,limit)
+            self.upload_ids=list(dict.fromkeys(self.upload_ids+self.offer(rows)))
+            self.upload_limitations=list(dict.fromkeys(self.upload_limitations+limitations+['Upload enumeration interrupted']))
+            self.record({'strategy':'preceding uploads','results':self.upload_ids,'limitations':self.upload_limitations})
+            raise
+        self.uploads_done=done and len(rows)<limit
+        self.upload_ids=list(dict.fromkeys(self.upload_ids+self.offer(rows)))
+        self.upload_limitations=list(dict.fromkeys(self.upload_limitations+limitations))
+        self.record({'strategy':'preceding uploads','requested':limit,'results':self.upload_ids,'playlist_exhausted':done,'limitations':limitations})
+        e.emit('discovery','tool_end',f'{len(self.upload_ids)} preceding uploads available')
+        return self.upload_ids
 
     def update(self, vid, bundle, coverage):
         e=self.e
@@ -115,6 +122,10 @@ class SharedDiscovery:
         # If a page contains more matching evidence than fits, commit the records that do fit and
         # disclose the evidence loss rather than dropping the whole page or claiming full retention.
         coverage=dict(coverage)
+        retained=tuple(c for c in bundle.comments if not e.is_excluded(c))
+        if len(retained)!=len(bundle.comments):
+            bundle=bundle.model_copy(update={'comments':retained})
+            coverage['retained']=len(retained)
         previous=e.store.get(vid)
         existing={c.key for c in previous.comments} if previous else set()
         additions=[c for c in bundle.comments if c.key not in existing]
@@ -135,56 +146,40 @@ class SharedDiscovery:
 
     async def scan(self,vid):
         e=self.e; s=e.settings
-        if s.search_scope=='original channel' and hasattr(e.source,'metadata'):
+        if e.plan.scope!='all_channels' and hasattr(e.source,'metadata'):
             from aia.platforms.youtube import timestamp
             meta=e.source.metadata.get(vid,{})
-            if not e.original.discussion.channel_id or meta.get('channelId')!=e.original.discussion.channel_id:
-                if not meta or not e.original.discussion.channel_id:
-                    raise CollectionError('Video or original channel metadata unavailable')
-                self.excluded.add(vid); self.record({'video':vid,'excluded':'Video outside configured channel scope'}); return
-            published=timestamp(meta.get('publishedAt'))
-            if not published or not e.original.discussion.published_at:
-                raise CollectionError('Video or original publication date unavailable')
-            if published>=e.original.discussion.published_at:
-                self.excluded.add(vid); self.record({'video':vid,'excluded':'Video outside prior-publication scope'}); return
+            if not meta:raise CollectionError('Video metadata unavailable')
+            if e.plan.scope in {'original_prior','original_channel'}:
+                if not e.original.discussion.channel_id:raise CollectionError('Original channel ID unavailable')
+                if meta.get('channelId')!=e.original.discussion.channel_id:
+                    self.excluded.add(vid); self.record({'video':vid,'excluded':'Video outside strategy channel scope'}); return
+            if e.plan.scope in {'original_prior','all_prior'}:
+                published=timestamp(meta.get('publishedAt'))
+                if not published or not e.original.discussion.published_at:
+                    raise CollectionError('Video or original publication date unavailable')
+                if published>=e.original.discussion.published_at:
+                    self.excluded.add(vid); self.record({'video':vid,'excluded':'Video outside prior-publication scope'}); return
         if hasattr(e.source,'scan'):
             coverage=await e.source.scan(vid,e.scan_targets,s.followup_pages,s.followup_reply_requests,s.scan_batch_pages,
-                                         lambda b,c:self.update(vid,b,c))
+                                         lambda b,c:self.update(vid,b,c),full_replies=e.plan.full_coverage)
         else:
             # Synthetic/test sources use their complete fixture, not the old live sampler.
             b=await e.source.sample(vid,s.followup_pages*100,s.followup_reply_requests)
             matched=tuple(c for c in b.comments if c.account_key in e.scan_targets)
-            coverage={'examined':len(b.comments),'retained':len(matched),'matching_comments':len(matched),
+            parent_ids={c.parent_id for c in matched if c.parent_id}
+            matched=tuple(c for c in b.comments if c.account_key in e.scan_targets or c.native_id in parent_ids)
+            coverage={'examined':len(b.comments),'retained':len(matched),'matching_comments':sum(c.account_key in e.scan_targets for c in matched),
                       'top_level_examined':sum(c.parent_id is None for c in b.comments),
                       'replies_examined':sum(c.parent_id is not None for c in b.comments),
                       'complete':b.complete,'can_continue':False,'limitations':list(b.limitations)}
             self.update(vid,b.model_copy(update={'comments':matched}),coverage)
         self.record({'video':vid,'sampled':coverage['examined'],**coverage})
 
-    async def refine(self):
-        e=self.e
-        if (not self.can_search() and not self.available()) or e.resources.discovery_model_blocked or (e.resources.unknown_model_requests and e.settings.spending_limit is not None): return
-        signature=(len(self.queries),len(self.offered),sum(x['examined'] for x in self.coverage.values()))
-        if signature==self.last_refinement_signature: return
-        self.last_refinement_signature=signature
-        try:
-            e.emit('discovery','assignment','Review shared discovery coverage')
-            revised=await e.backend.refine(e,self.history[-30:])
-            fresh=[q[:250] for q in revised.queries[:20] if query_key(q[:250]) not in self.queries and query_key(q[:250]) not in {query_key(x) for x in self.pending_queries}]
-            self.pending_queries.extend(fresh)
-            self.priority=list(dict.fromkeys(v for v in getattr(revised,'priority_video_ids',[]) if v in self.offered))
-            self.record({'strategy':'refinement','new_queries':fresh,'priority_video_ids':self.priority,'rationale':getattr(revised,'rationale','')[:4000]})
-            e.emit('discovery','completed','Shared discovery strategy reviewed')
-        except AIAError as exc:
-            self.record({'strategy':'refinement','error':str(exc)})
-
-    def work_possible(self):
-        return bool(self.available() or (self.can_search() and self.has_queries()) or self.can_upload())
-
     def summary(self):
         visited=set(self.coverage)
         scanned={v for v,c in self.coverage.items() if c.get('top_level_pages',0) or c['examined'] or c['complete']}
-        return {'passes':self.pass_number,'offered_videos':len(self.offered),
+        return {'passes':self.pass_number,'preceding_upload_ids':self.upload_ids,'upload_limitations':self.upload_limitations,'offered_videos':len(self.offered),
                 'visited_videos':len(visited),'scanned_videos':len(scanned),
                 'unscanned_video_ids':[v for v in self.ordered() if v not in scanned],
                 'failed_video_ids':sorted(self.failed),'excluded_video_ids':sorted(self.excluded),'continuable_videos':len(self.available()) if self.e.original else 0,
@@ -198,85 +193,3 @@ class SharedDiscovery:
                 'extra_reply_matches':sum(c.get('extra_reply_matches',0) for c in self.coverage.values()),
                 'reply_successful_pages':sum(c.get('reply_successful_pages',0) for c in self.coverage.values())}
 
-    async def run(self,outcomes):
-        e=self.e; s=e.settings; self.pass_number+=1
-        start=len(self.history); examined=set(); queries=0
-        initial_collection=e.resources.collection_requests
-        e.resources.candidate_collection_end=initial_collection+s.candidate_collection_requests
-        pass_limited=False
-        try:
-            for round_number in range(s.discovery_rounds):
-                e.resources.check_discovery()
-                if all(e.discovery_goal(o['key']) for o in outcomes): break
-                if e.global_collection_exhausted(): break
-                before=(len(self.queries),sum(x['examined']+x.get('top_level_pages',0)+x.get('reply_pages',0) for x in self.coverage.values()),len(self.coverage),len(self.failed),len(self.excluded),self.uploads_done)
-                # Keep pending search results across passes. Never discard them due to replacement.
-                count=0
-                # Do not spend the entire search budget creating a queue that the
-                # approved collection budget cannot reach. Allow fresh searches
-                # again as the unscanned backlog shrinks.
-                while self.can_search() and self.has_queries() and queries<s.searches_per_candidate and count<2 and (
-                    not s.adaptive_reply_allocation or sum(v not in self.coverage for v in self.available()) < max(4,s.videos_per_candidate*2)) :
-                    q=next(q for q in self.pending_queries if query_key(q) and query_key(q) not in self.queries)
-                    await self.search(q[:250]); queries+=1; count+=1
-                if not self.available() and self.can_upload(): await self.uploads()
-                choices=self.available()
-                self.allocate_replies(choices)
-                if not e.resources.allow_extra_replies():
-                    choices=[v for v in choices if self.top_work(v)]
-                # Rotate by completed page depth, then priority. Give unexamined videos a first visit before extending.
-                order={v:i for i,v in enumerate(choices)}
-                choices.sort(key=lambda v:(self.coverage.get(v,{}).get('top_level_pages',0),order[v]))
-                # Give the discovery agent a bounded deeper-scan preference without starving
-                # the rest of the queue. Other slots retain breadth-first rotation.
-                deeper=[v for v in self.priority if v in choices and v in self.coverage][:max(1,s.videos_per_candidate//3)]
-                choices=deeper+[v for v in choices if v not in deeper]
-                selected=[]; remaining=s.videos_per_candidate-len(examined)
-                for v in choices:
-                    if v in examined: selected.append(v)
-                    elif remaining>0: selected.append(v); remaining-=1
-                choices=selected
-                if hasattr(e.source,'prefetch') and choices:
-                    await e.source.prefetch(choices)
-                    for vid in choices:
-                        meta=e.source.metadata.get(vid,{}) if hasattr(e.source,'metadata') else {}
-                        if meta:
-                            self.offered[vid].update(title=meta.get('title',self.offered[vid]['title']),description=meta.get('description','')[:1500])
-                for vid in choices:
-                    if all(e.discovery_goal(o['key']) for o in outcomes): break
-                    if vid not in examined and len(examined)>=s.videos_per_candidate: continue
-                    if e.global_collection_exhausted(): break
-                    if e.resources.collection_requests>=e.resources.candidate_collection_end:
-                        pass_limited=True; break
-                    # Recalculate after every visit; reply-only work can use
-                    # unused allocation once broader top-level work is gone.
-                    self.allocate_replies(self.available())
-                    if not e.resources.allow_extra_replies() and not self.top_work(vid): continue
-                    examined.add(vid); e.resources.tool_calls+=1
-                    e.emit('discovery','tool_start','Scan shared discussion',details={'video':vid})
-                    try:
-                        await self.scan(vid)
-                    except BudgetExceeded as exc:
-                        self.record({'video':vid,**self.coverage.get(vid,{}),'error':str(exc)}); pass_limited=True; break
-                    except CollectionError as exc:
-                        self.failed.add(vid); self.record({'video':vid,**self.coverage.get(vid,{}),'error':str(exc)}); e.emit('discovery','tool_error',str(exc))
-                if e.global_collection_exhausted() or pass_limited: break
-                if all(e.discovery_goal(o['key']) for o in outcomes): break
-                if round_number==0 and self.can_upload(): await self.uploads()
-                if (not self.available() and not (self.can_search() and self.has_queries())) or (round_number+1<s.discovery_rounds and (not self.has_queries() or round_number%2==0)):
-                    await self.refine()
-                after=(len(self.queries),sum(x['examined']+x.get('top_level_pages',0)+x.get('reply_pages',0) for x in self.coverage.values()),len(self.coverage),len(self.failed),len(self.excluded),self.uploads_done)
-                if before==after and not (self.can_search() and self.has_queries()): break
-        except BudgetExceeded as exc:
-            self.record({'strategy':'pass budget','error':str(exc)}); pass_limited=True
-        except CollectionError as exc:
-            self.record({'strategy':'metadata batch','error':str(exc)})
-            return 'technical failure',list(range(start,len(self.history)))
-        finally:
-            e.resources.candidate_collection_end=None
-        if e.global_collection_exhausted() or e.resources.discovery_stop: status='budget limited'
-        elif not self.coverage and (not self.can_search() and not self.offered): status='budget limited'
-        elif not any(x['examined'] or x.get('top_level_pages',0) or x['complete'] for x in self.coverage.values()) and any('error' in h for h in self.history): status='technical failure'
-        elif pass_limited or self.work_possible() or self.failed or any(not x['complete'] for x in self.coverage.values()): status='coverage limited'
-        else: status='insufficient evidence'
-        return status,list(range(start,len(self.history)))

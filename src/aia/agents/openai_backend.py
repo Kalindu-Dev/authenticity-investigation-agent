@@ -1,11 +1,13 @@
-"""Four specialized Agents SDK definitions. No credentials in prompts or diagnostics."""
+"""Strategy, management and specialist Agents SDK definitions. No credentials in prompts or diagnostics."""
 import json
-from dataclasses import dataclass
-from agents import Agent, ModelSettings, RunConfig, RunHooks, Runner
+from dataclasses import dataclass, field
+from agents import Agent, ModelSettings, RunConfig, RunHooks, Runner, WebSearchTool
 from agents import OpenAIResponsesModel
 from openai import AsyncOpenAI
 from aia.agents import prompts
-from aia.agents.engine import Plan, DiscoveryStrategy, compact, fit_evidence
+from aia.completion import objective_defaults
+from aia.agents.engine import compact, fit_evidence
+from aia.strategy import Strategy, ManagerDecision, EvidenceReview, CAPABILITIES
 from aia.errors import AIAError, AgentError, BudgetExceeded
 from aia.models import AccountAssessment, CollectiveAssessment
 from aia.analysis.patterns import participation_patterns, reply_interactions
@@ -15,6 +17,7 @@ class Context:
     engine: object
     role: str
     target: str | None = None
+    source_urls: set[str] = field(default_factory=set)
 
 
 class Hooks(RunHooks):
@@ -22,7 +25,7 @@ class Hooks(RunHooks):
         c = context.context
         # Approximate token usage; use the stricter byte bound when the user opts into spending limits.
         schema = agent.output_type.model_json_schema() if agent.output_type else {}
-        tools = [{'name':t.name,'description':t.description,'schema':t.params_json_schema} for t in agent.tools]
+        tools = [{'name':getattr(t,'name',type(t).__name__),'description':getattr(t,'description',''),'schema':getattr(t,'params_json_schema',{})} for t in agent.tools]
         size=len(json.dumps([system_prompt,input_items,schema,tools],default=str,ensure_ascii=False).encode())
         estimate=(size if c.engine.settings.spending_limit is not None else (size+1)//2)+2048
         c.engine.resources.reserve_model(c.role,estimate)
@@ -31,6 +34,16 @@ class Hooks(RunHooks):
         c = context.context
         u = response.usage
         c.engine.resources.settle_model(u.input_tokens,u.output_tokens)
+        def field_value(obj,key):return obj.get(key) if isinstance(obj,dict) else getattr(obj,key,None)
+        def add_url(url):
+            if isinstance(url,str) and url.startswith(('https://','http://')):c.source_urls.add(url)
+        for item in response.output:
+            if field_value(item,'type')=='web_search_call':
+                c.engine.resources.web_search_calls+=1
+                for source in field_value(field_value(item,'action'),'sources') or []:add_url(field_value(source,'url'))
+            for content in field_value(item,'content') or []:
+                for annotation in field_value(content,'annotations') or []:
+                    if field_value(annotation,'type')=='url_citation':add_url(field_value(annotation,'url'))
         c.engine.emit(c.role,'model_end','Model response received',c.target,{'input_tokens':u.input_tokens,'output_tokens':u.output_tokens})
 
 
@@ -39,14 +52,22 @@ class OpenAIBackend:
     def __init__(self,model,key,settings):
         self.client = AsyncOpenAI(api_key=key,max_retries=0,timeout=settings.model_timeout_seconds)
         self.model_name = model
-        self.model = OpenAIResponsesModel(model=model,openai_client=self.client)
-        def make(name,instructions,output,tools=None):
-            return Agent(name=name,instructions=instructions,model=self.model,output_type=output,
-                         tools=tools or [],model_settings=ModelSettings(max_tokens=settings.max_output_tokens,parallel_tool_calls=False))
-        self.agents = {'planning':make('Investigation Planning Agent',prompts.PLANNING,Plan),
-                       'discovery':make('Evidence Discovery Agent',prompts.DISCOVERY,DiscoveryStrategy),
-                       'individual':make('Individual Analysis Agent',prompts.INDIVIDUAL,AccountAssessment),
-                       'collective':make('Collective Analysis Agent',prompts.COLLECTIVE,CollectiveAssessment)}
+        self.models={role:getattr(settings,role+'_model') or model for role in ('strategist','manager','content','factual','patterns','individual','collective')}
+        def make(role,name,instructions,output):
+            research=role=='factual' and settings.web_verification
+            options={'max_tokens':settings.max_output_tokens,'parallel_tool_calls':False}
+            if research: options['response_include']=['web_search_call.action.sources']
+            return Agent(name=name,instructions=instructions,model=OpenAIResponsesModel(model=self.models[role],openai_client=self.client),output_type=output,
+                         tools=[WebSearchTool()] if research else [],model_settings=ModelSettings(**options))
+        self.agents = {role:make(role,name,prompt,output) for role,name,prompt,output in [
+            ('strategist','Investigation Strategist',prompts.STRATEGIST,Strategy),
+            ('manager','Investigation Manager',prompts.MANAGER,ManagerDecision),
+            ('content','Content Specialist',prompts.CONTENT,EvidenceReview),
+            ('factual','Factual Verification Specialist',prompts.FACTUAL,EvidenceReview),
+            ('patterns','Pattern and Consistency Specialist',prompts.PATTERNS,EvidenceReview),
+            ('individual','Individual Analysis Agent',prompts.INDIVIDUAL,AccountAssessment),
+            ('collective','Collective Analysis Agent',prompts.COLLECTIVE,CollectiveAssessment)]}
+        self.last_source_urls=set()
     async def close(self):
         await self.client.close()
     async def run(self,ctx,payload):
@@ -56,8 +77,9 @@ class OpenAIBackend:
             raise BudgetExceeded('Initial agent context exceeds configured allowance')
         try:
             result=await Runner.run(self.agents[ctx.role],input=text,context=ctx,
-                hooks=Hooks(),max_turns=6,
+                hooks=Hooks(),max_turns=e.settings.agent_turns,
                 run_config=RunConfig(tracing_disabled=True))
+            self.last_source_urls=set(ctx.source_urls)
             return result.final_output
         except AIAError:
             raise
@@ -65,52 +87,43 @@ class OpenAIBackend:
             raise AgentError(f'Model execution failed ({type(exc).__name__})') from None
         finally:
             e.resources.abandon_model()
-    async def plan(self,e):
-        # Supply the original discussion and full distinct comments as space permits.
+    async def strategy(self,e):
         records=e.store.records(discussion=e.original.discussion.key)
-        payload={'title':e.original.discussion.title,'description':e.original.discussion.description,
-                 'scope':e.settings.search_scope,'guidance':e.settings.instructions,
-                 'original_video':e.original.discussion.native_id}
-        # Planning does not need stable author identifiers or full metadata for every comment.
-        texts=[]; seen=set(); used=len(compact(dict(payload,comments=[])))+256
-        for r in records:
-            text=r.comment.text; key=' '.join(text.casefold().split())
-            if not key or key in seen: continue
-            seen.add(key)
-            size=len(compact(text))+1
-            if used+size>e.settings.context_chars: continue
-            texts.append(text); used+=size
-        payload.update(comments=texts,original_sample_size=len(records),included_distinct_comments=len(texts))
-        if len(compact(payload))>e.settings.context_chars:
-            raise BudgetExceeded('Planning metadata exceeds context allowance; increase context characters')
-        return await self.run(Context(e,'planning'),payload)
-
-    async def refine(self,e,history):
         s=e.settings
-        payload={'topics':e.plan.topics,'scope':s.search_scope,'guidance':s.instructions,
-                 'original_title':e.original.discussion.title,'recent_coverage':history,
-                 'candidate_progress':[{'status':o['status'],'manual':o['origin']=='user',
-                    'additional_comments':len(e.additional(o['key'])), 'desired_met':e.discovery_goal(o['key'])} for o in e.outcomes],
-                 'previous_queries':[h['query'] for h in e.shared.history if 'query' in h],
-                 'remaining_search_requests':max(0,s.search_limit-e.resources.search_requests),
-                 'remaining_collection_requests':max(0,s.collection_limit-e.resources.collection_requests),
-                 'per_video_top_level_page_limit':s.followup_pages,'per_video_extra_reply_limit':s.followup_reply_requests,
-                 'reply_allocation':e.resources.reply_allocation,'discovery_time_remaining_seconds':round(e.resources.discovery_time_left()),
-                 'eligible_account_count':len(e.scan_targets),
-                 'available_videos':[]}
-        used=len(compact(payload))+256
-        available=set(e.shared.available())
-        for vid in e.shared.ordered():
-            v=e.shared.offered[vid]; coverage=e.shared.coverage.get(vid,{})
-            row={'id':vid,'title':v['title'],'description':v.get('description',''),
-                 'examined':coverage.get('examined',0),'matching_comments':coverage.get('matching_comments',0),
-                 'top_level_pages':coverage.get('top_level_pages',0),'reported_comment_count':coverage.get('reported_video_comment_count'),
-                 'unexamined_replies':coverage.get('unexamined_replies_in_seen_threads'),
-                 'can_continue':vid in available}
-            size=len(compact(row))+1
-            if used+size>s.context_chars: continue
-            payload['available_videos'].append(row); used+=size
-        return await self.run(Context(e,'discovery'),payload)
+        payload={'objective':s.instructions,'validation_feedback':e.strategy_feedback,'original':e.original.discussion.model_dump(mode='json'),
+            'capabilities':CAPABILITIES,'available_models':self.models,'web_verification_enabled':s.web_verification,
+            'settings':s.model_dump(mode='json'),'objective_defaults':objective_defaults(s),'usage':e.resources.snapshot(),
+            'candidate_pool':[{'account':a.key,'included':i<len(e.manual),'selection_rank':i+1} for i,a in enumerate(e.manual+e.eligible)]}
+        payload,_=fit_evidence(payload,records,s.context_chars)
+        return await self.run(Context(e,'strategist'),payload)
+
+    async def manage(self,e,state):
+        return await self.run(Context(e,'manager'),state)
+
+    async def review(self,e,account,role,records,previous,final=False,repair=None):
+        # Research sees statements, not public account names or profile URLs. The assigned key is a local identifier for citation validation.
+        all_records=records
+        # Leave room for metadata and previous reviews. Prefer the unseen-first order
+        # supplied by the executor; remaining records are explicitly reviewed in later packets.
+        chosen=[]; used=0
+        for row in records:
+            size=len(compact(row.comment.model_dump(mode='json')))+100
+            if used+size>e.settings.context_chars*0.65 and chosen:break
+            chosen.append(row);used+=size
+        records=tuple(chosen)
+        payload=self.analysis_payload(e,records,repair)
+        payload.update(assigned_account=account.key,strategy=e.plan.model_dump(mode='json'),
+            previous_reviews=previous,final_review=final,completion_contract=e.contract.model_dump(mode='json') if e.contract else None)
+        payload,visible=fit_evidence(payload,records,e.settings.context_chars)
+        if not visible: raise BudgetExceeded('No specialist evidence fits context')
+        if role=='factual':
+            # The specialist needs the claims and citations, not real author identifiers.
+            payload['assigned_account']='assigned-account'
+            for row in payload['evidence']: row['account']='assigned-account'
+        out=await self.run(Context(e,role,account.key),payload)
+        if len(visible)<len(all_records):
+            out=out.model_copy(update={'gaps':[*out.gaps,'This review packet included a subset of the collected account evidence.']})
+        return out,visible,set(self.last_source_urls)
 
     def analysis_payload(self,e,records,repair):
         vids={r.comment.discussion_id for r in records}
@@ -130,7 +143,8 @@ class OpenAIBackend:
             if (c.discussion_key,c.native_id) in parents and r.evidence_id not in target_ids:
                 context.append({'id':r.evidence_id,'video':c.discussion_id,'text':c.text,'parent_id':c.native_id})
         # Reserve most of the context for target evidence; ancillary context is explicitly bounded.
-        payload={'guidance':e.settings.instructions,'validation_feedback':repair,'videos':videos,'parent_context':[]}
+        payload={'guidance':e.settings.instructions,'validation_feedback':repair,'videos':videos,'parent_context':[],
+                 'discovery_coverage':{'visited':len(e.shared.coverage),'complete':sum(c['complete'] for c in e.shared.coverage.values()),'examined':sum(c['examined'] for c in e.shared.coverage.values()),'required_remaining':len(e.pending_required()),'failed':len(e.shared.failed)},'discovery_stop':e.resources.discovery_stop or e.stop_reason,'completion_contract':e.contract.model_dump(mode='json') if e.contract else None}
         # Include video descriptions when useful context fits; reserve most room for evidence.
         room=max(0,e.settings.context_chars//5-len(compact(payload)))
         for video in videos:
@@ -150,6 +164,8 @@ class OpenAIBackend:
         records=e.store.records(accounts={account.key})
         payload=self.analysis_payload(e,records,repair)
         payload['assigned_account']=account.key
+        payload['strategy']=e.plan.model_dump(mode='json') if e.plan else None
+        payload['specialist_reviews']=e.reviews_for(account.key)
         payload,visible=fit_evidence(payload,records,e.settings.context_chars)
         if not visible: raise BudgetExceeded('No individual evidence fits the context allowance')
         if payload['evidence_scope']['omitted']:
@@ -163,6 +179,8 @@ class OpenAIBackend:
         records=e.store.records(accounts=targets)
         payload=self.analysis_payload(e,records,repair)
         payload['assigned_accounts']=sorted(targets)
+        payload['strategy']=e.plan.model_dump(mode='json') if e.plan else None
+        payload['specialist_reviews']={k:e.reviews_for(k) for k in sorted(targets)}
         # Provide all target evidence that fits, not only preselected co-participation patterns.
         payload,visible=fit_evidence(payload,records,e.settings.context_chars)
         if not visible: raise BudgetExceeded('No collective evidence fits the context allowance')
