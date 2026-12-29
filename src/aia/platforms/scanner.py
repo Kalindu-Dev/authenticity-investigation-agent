@@ -10,6 +10,7 @@ class ScanCursor:
     discussion: Discussion
     targets: frozenset
     reported_count: int | None = None
+    full_replies: bool = False
     retained: dict = field(default_factory=dict)
     seen_top: set = field(default_factory=set)
     seen_replies: set = field(default_factory=set)
@@ -94,9 +95,9 @@ class CommentScanner:
         remaining=reply_cap-c.reply_pages
         if remaining<=0: return
         # Keep only a bounded set of parent bodies. Count skipped reply coverage.
-        capacity=min(32,max(1,remaining*2))
+        capacity=max(1,remaining*2)
         candidate={'top':top,'missing':missing,'token':None,'tokens':set(),'has_match':has_match}
-        if len(c.reply_queue)<capacity:
+        if c.full_replies or len(c.reply_queue)<capacity:
             c.reply_queue.append(candidate)
         else:
             worst=min(c.reply_queue,key=self.reply_priority)
@@ -105,14 +106,16 @@ class CommentScanner:
                 c.reply_queue.append(candidate)
             c.reply_threads_deferred+=1
 
-    async def scan(self,identifier,targets,page_cap,reply_cap,batch_pages,on_update):
+    async def scan(self,identifier,targets,page_cap,reply_cap,batch_pages,on_update,*,full_replies=False):
         from aia.platforms.youtube import COMMENT_FIELDS, THREAD_FIELDS
         source=self.source
         targets=frozenset(targets)
         if identifier not in self.cursors:
             discussion=await source.discussion(identifier)
-            self.cursors[identifier]=ScanCursor(discussion,targets,source.comment_counts.get(identifier))
+            self.cursors[identifier]=ScanCursor(discussion,targets,source.comment_counts.get(identifier),full_replies)
         c=self.cursors[identifier]
+        if full_replies!=c.full_replies:
+            raise CollectionError("Reply coverage policy changed after scanning began")
         if targets!=c.targets:
             raise CollectionError('Scan target set changed; previous pages cannot be reused safely')
         def publish():
@@ -159,6 +162,7 @@ class CommentScanner:
             publish()
         # At most one extra reply page per visit while top-level scanning is ongoing.
         allowance=reply_cap-c.reply_pages if c.top_exhausted or c.top_failed or c.top_pages>=page_cap else min(1,reply_cap-c.reply_pages)
+        allowance=min(allowance,batch_pages)
         for _ in range(max(0,allowance)):
             if not c.reply_queue or not source.client.budget.allow_extra_replies(): break
             state=max(c.reply_queue,key=self.reply_priority)

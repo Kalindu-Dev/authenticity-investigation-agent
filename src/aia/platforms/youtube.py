@@ -10,7 +10,7 @@ from aia.platforms.urls import canonical_url
 COMMENT_FIELDS = 'id,snippet(authorChannelId/value,authorDisplayName,textDisplay,likeCount,publishedAt)'
 THREAD_FIELDS = ('nextPageToken,items(snippet(totalReplyCount,topLevelComment('+COMMENT_FIELDS+')),'
                  'replies/comments('+COMMENT_FIELDS+'))')
-META_FIELDS = 'items(id,snippet(title,description,publishedAt,channelTitle,channelId),statistics/commentCount)'
+META_FIELDS = 'items(id,snippet(title,description,publishedAt,channelTitle,channelId,thumbnails),statistics(commentCount,likeCount))'
 
 def timestamp(value):
     return datetime.fromisoformat(value.replace('Z','+00:00')) if value else None
@@ -35,31 +35,38 @@ class YouTube:
     def __init__(self, client):
         self.client=client
         self.search_cache={}; self.cache={}; self.failed={}; self.metadata={}; self.cursors={}
-        self.upload_cache={}; self.comment_counts={}
+        self.upload_cache={}; self.comment_counts={}; self.like_counts={}; self.prior_upload_cache={}
         from aia.platforms.scanner import CommentScanner
         self.scanner=CommentScanner(self)
     def hit(self, key):
         d=self.client.budget.cache_hits
         d[key]=d.get(key,0)+1
-    async def search(self, query, limit, *, channel_id=None, order='relevance', published_before=None):
+    async def search(self,query,limit,*,channel_id=None,order='relevance',published_before=None):
+        rows,_=await self.search_page(query,limit,channel_id=channel_id,order=order,published_before=published_before)
+        return rows
+
+    async def search_page(self,query,limit,*,channel_id=None,order='relevance',published_before=None,page_token=None):
         query=' '.join(query.split())[:250]
         if not query: raise CollectionError('Empty topic query')
-        key=(query.casefold(),limit,channel_id,order,published_before)
+        key=(query.casefold(),limit,channel_id,order,published_before,page_token)
         if key in self.search_cache:
             self.hit('search'); return self.search_cache[key]
         params={'part':'snippet','type':'video','q':query,'maxResults':limit,'order':order,
-                'fields':'items(id/videoId,snippet(title,description,channelId,publishedAt))'}
+                'fields':'nextPageToken,items(id/videoId,snippet(title,description,channelId,publishedAt))'}
         if channel_id: params['channelId']=channel_id
         if published_before: params['publishedBefore']=published_before
+        if page_token:params['pageToken']=page_token
         data=await self.client.get('search',params)
         try:
             result=[]
             for item in data['items']:
+                if not item.get('id',{}).get('videoId'):continue
                 identifier=item['id']['videoId']; canonical_url(identifier); sn=item['snippet']
                 if channel_id and sn.get('channelId')!=channel_id: continue
-                result.append({'id':identifier,'title':sn['title'][:200],'description':sn.get('description','')[:300]})
-            self.search_cache[key]=result
-            return result
+                result.append({'id':identifier,'title':sn['title'],'description':sn.get('description',''),'published_at':sn.get('publishedAt'),'channel_id':sn.get('channelId')})
+            value=(result,data.get('nextPageToken'))
+            self.search_cache[key]=value
+            return value
         except (KeyError,TypeError,ValueError): raise CollectionError('Unexpected search response') from None
     async def uploads(self, channel_id, limit):
         key=(channel_id,limit)
@@ -75,6 +82,53 @@ class YouTube:
             result.append({'id':vid,'title':sn['title'][:200],'description':''})
         self.upload_cache[key]=result
         return result
+    async def prior_uploads(self, original, limit):
+        """Resume upload enumeration until enough accessible earlier videos are verified.
+
+        The provider playlist order is retained; exact publication ordering is checked
+        within the observed prefix, not assumed to be globally guaranteed.
+        """
+        if not original.channel_id or not original.published_at:
+            raise CollectionError('Original channel or publication time unavailable')
+        key=original.native_id
+        state=self.prior_upload_cache.setdefault(key,{'playlist':None,'token':None,'tokens':set(),'rows':{},'done':False,'limitations':[]})
+        if not state['playlist']:
+            data=await self.client.get('channels',{'part':'contentDetails','id':original.channel_id,'fields':'items(contentDetails/relatedPlaylists/uploads)'})
+            try: state['playlist']=data['items'][0]['contentDetails']['relatedPlaylists']['uploads']
+            except (KeyError,IndexError,TypeError): raise CollectionError('Uploads playlist unavailable') from None
+        while len(state['rows'])<limit and not state['done']:
+            params={'part':'snippet,contentDetails','playlistId':state['playlist'],'maxResults':50,'fields':'nextPageToken,items(contentDetails(videoId,videoPublishedAt),snippet(title,resourceId/videoId))'}
+            if state['token']: params['pageToken']=state['token']
+            page=await self.client.get('playlistItems',params)
+            ids=[]
+            for item in page.get('items',[]):
+                vid=item.get('contentDetails',{}).get('videoId') or item.get('snippet',{}).get('resourceId',{}).get('videoId')
+                if not vid or vid==key: continue
+                canonical_url(vid); ids.append(vid)
+            await self.prefetch(ids)
+            for vid in ids:
+                meta=self.metadata.get(vid)
+                if not meta:
+                    state['limitations'].append('Unavailable upload: '+vid); continue
+                dt=timestamp(meta.get('publishedAt'))
+                if not dt or meta.get('channelId')!=original.channel_id:
+                    state['limitations'].append('Upload metadata could not be verified: '+vid); continue
+                if dt<original.published_at:
+                    if state['rows'] and dt>next(reversed(state['rows'].values()))['published_at']:
+                        state['limitations'].append('Upload playlist publication order was not strictly descending')
+                    state['rows'].setdefault(vid,{'id':vid,'title':meta['title'],'description':meta.get('description',''),'published_at':dt})
+            token=page.get('nextPageToken')
+            if not token: state['done']=True
+            elif token in state['tokens']:
+                state['done']=True; state['limitations'].append('Repeated uploads page token')
+            else: state['tokens'].add(token); state['token']=token
+        return self.prior_upload_results(original,limit)
+
+    def prior_upload_results(self,original,limit):
+        state=self.prior_upload_cache.get(original.native_id,{'rows':{},'done':False,'limitations':[]})
+        rows=sorted(state['rows'].values(),key=lambda x:x['published_at'],reverse=True)[:limit]
+        return [{'id':r['id'],'title':r['title'],'description':r['description'],'published_at':r['published_at'].isoformat()} for r in rows],state['done'],list(dict.fromkeys(state['limitations']))
+
     async def prefetch(self, identifiers):
         ids=list(dict.fromkeys(i for i in identifiers if i not in self.metadata and i not in self.failed))
         for i in ids: canonical_url(i)
@@ -84,6 +138,8 @@ class YouTube:
             for item in data['items']:
                 if item['id'] in chunk:
                     self.metadata[item['id']]=item['snippet']
+                    likes=item.get('statistics',{}).get('likeCount')
+                    if likes is not None and str(likes).isdigit(): self.like_counts[item['id']]=int(likes)
                     count=item.get('statistics',{}).get('commentCount')
                     if count is not None and str(count).isdigit(): self.comment_counts[item['id']]=int(count)
             for i in chunk:
@@ -110,10 +166,10 @@ class YouTube:
         else: self.hit('metadata')
         if identifier not in self.metadata: raise CollectionError('Video unavailable')
         sn=self.metadata[identifier]
-        return Discussion(platform=Platform.YOUTUBE,native_id=identifier,title=sn['title'],description=sn.get('description','')[:30000],source_url=canonical_url(identifier),published_at=timestamp(sn.get('publishedAt')),community=sn.get('channelTitle'),channel_id=sn.get('channelId'))
+        return Discussion(platform=Platform.YOUTUBE,native_id=identifier,title=sn['title'],description=sn.get('description','')[:30000],source_url=canonical_url(identifier),published_at=timestamp(sn.get('publishedAt')),community=sn.get('channelTitle'),channel_id=sn.get('channelId'),thumbnail_url=next((sn.get('thumbnails',{}).get(k,{}).get('url') for k in ('high','medium','default') if sn.get('thumbnails',{}).get(k,{}).get('url')),None),like_count=self.like_counts.get(identifier),comment_count=self.comment_counts.get(identifier))
 
-    async def scan(self, identifier, targets, page_cap, reply_cap, batch_pages, on_update):
-        return await self.scanner.scan(identifier,targets,page_cap,reply_cap,batch_pages,on_update)
+    async def scan(self, identifier, targets, page_cap, reply_cap, batch_pages, on_update, *, full_replies=False):
+        return await self.scanner.scan(identifier,targets,page_cap,reply_cap,batch_pages,on_update,full_replies=full_replies)
 
     async def _sample(self, identifier, limit, reply_requests):
         if identifier not in self.cursors:

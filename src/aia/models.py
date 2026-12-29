@@ -100,6 +100,9 @@ class Discussion(Record):
     published_at: datetime | None = None
     community: str | None = Field(default=None, max_length=500)
     channel_id: NativeID | None = None
+    thumbnail_url: str | None = None
+    like_count: int | None = None
+    comment_count: int | None = None
 
     @property
     def key(self) -> str:
