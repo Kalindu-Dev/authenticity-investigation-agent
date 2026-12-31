@@ -231,6 +231,18 @@ def test_streamlit_objective_and_independent_settings(monkeypatch,tmp_path):
     next(x for x in at.button if x.label=='Load video').click().run()
     assert not at.exception
     assert next(x for x in at.button if x.label=='Plan investigation').disabled
+    assert next(x for x in at.number_input if x.label=='Initial target').value==10
+    assert next(x for x in at.number_input if x.label=='Maximum accounts').value==100
+    next(x for x in at.checkbox if x.label=='Customize investigation objectives').check().run()
+    assert not at.exception
+    assert next(x for x in at.number_input if x.label=='Qualified reserve candidates').value==5
+    assert next(x for x in at.number_input if x.label=='Initial discussion coverage').value==50
+    assert next(x for x in at.number_input if x.label=='Expansion increment').value==25
+    assert next(x for x in at.number_input if x.label=='Maximum discussion coverage').value==300
+    next(x for x in at.checkbox if x.label=='Set numerical evidence floors (if applicable)').check().run()
+    assert not at.exception
+    assert next(x for x in at.number_input if x.label=='Minimum additional comments per account').value==50
+    assert next(x for x in at.number_input if x.label=='Minimum additional videos per account').value==20
     next(x for x in at.text_area if x.label=='What do you want to find out?').set_value('Examine prior discussions').run()
     assert not next(x for x in at.button if x.label=='Plan investigation').disabled
     old=next(x for x in at.number_input if x.label=='YouTube collection requests').value

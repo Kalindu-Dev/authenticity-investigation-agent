@@ -12,7 +12,7 @@ class Settings(Record):
     excluded_comments: tuple[str,...] = Field(default=(), max_length=1000)
     excluded_accounts: tuple[str,...] = Field(default=(), max_length=1000)
     automatic_target: int = Field(default=10, ge=0, le=100)
-    maximum_candidates: int = Field(default=20, ge=0, le=HARD_LIMITS.maximum_candidates)
+    maximum_candidates: int = Field(default=100, ge=0, le=HARD_LIMITS.maximum_candidates)
     ranking: str = Field(default='score', pattern='^(score|rank)$')
     included_effort: str = Field(default='extended', pattern='^(standard|extended|maximum)$')
     depth_profile: str = Field(default='balanced', pattern='^(quick|balanced|thorough)$')
@@ -25,7 +25,7 @@ class Settings(Record):
     completion_mode: str | None = Field(default=None, pattern='^(fixed_coverage|evidence_or_coverage|original_only)$')
     expansion_increment: int | None = Field(default=None, ge=1, le=5000)
     maximum_coverage: int | None = Field(default=None, ge=1, le=5000)
-    reserve_candidates: int = Field(default=3, ge=0, le=100)
+    reserve_candidates: int = Field(default=5, ge=0, le=100)
     final_individual: bool = True
     final_collective: bool = True
     factual_analysis: bool = True

@@ -8,7 +8,8 @@ import pytest
 from aia.agents.context import analysis_context, model_input, strategy_context, prepared_chars
 from aia.agents.engine import Baseline, compact
 from aia.cache import InvestigationCache
-from aia.completion import build_contract
+from aia.completion import build_contract, objective_defaults
+from aia.config import Settings
 from aia.errors import BudgetExceeded, CollectionError
 from aia.jobs import Journal, Worker
 from aia.models import Citation, FactualClaim, Finding, Signal
@@ -166,7 +167,7 @@ def test_context_prefix_stable_and_evidence_is_explicit():
     assert sh1['approved_discovery_contract']==r['approved_completion_contract']
     shared,packet,visible=strategy_context(e)
     assert 'expansion' in shared['capabilities'] and 'analysis' in shared['capabilities']
-    assert packet['settings']['defaults']['minimum_additional_comments']==30
+    assert packet['settings']['defaults']['minimum_additional_comments']==50
     assert packet['evidence_scope']['included']==len(visible)
     assert 'prompt_cache_breakpoint' not in model_input('rules',shared,packet,True,False)[0]['content'][0]
 
@@ -209,7 +210,6 @@ def test_ui_state_and_labels():
 
 
 def test_adaptive_floor_can_exceed_initial_window():
-    from aia.config import Settings
     s=Settings(video_url='demo',discussion_target=5,minimum_additional_videos=15,completion_mode='evidence_or_coverage',maximum_coverage=20)
     assert s.minimum_additional_videos==15
     with pytest.raises(ValueError):
@@ -220,3 +220,27 @@ def test_prepared_context_bound_counts_real_message_text():
     messages=model_input('rules',{'static':'rules'},{'evidence':text})
     assert prepared_chars(messages)==128+sum(len(b['text']) for m in messages for b in m['content'])
     assert prepared_chars(messages)<len(compact(messages))
+
+
+def test_experimental_account_defaults():
+    s=Settings(video_url='demo')
+    assert (s.automatic_target,s.maximum_candidates,s.reserve_candidates)==(10,100,5)
+    assert s.depth_profile=='balanced'
+    assert objective_defaults(s)['reserve_candidates']==5
+
+
+@pytest.mark.parametrize('profile,expected',[
+    ('quick',(15,15,100,15,5,3,1)),
+    ('balanced',(50,25,300,50,20,6,2)),
+    ('thorough',(100,50,750,100,40,10,3)),
+])
+def test_experimental_depth_defaults(profile,expected):
+    s=Settings(video_url='demo',depth_profile=profile)
+    fields=('discussion_target','expansion_increment','maximum_coverage',
+            'minimum_additional_comments','minimum_additional_videos',
+            'search_topics','search_pages_per_topic')
+    defaults=objective_defaults(s)
+    assert tuple(defaults[k] for k in fields)==expected
+    assert all(getattr(s,k) is None for k in fields)
+    override=Settings(video_url='demo',depth_profile=profile,minimum_additional_comments=7)
+    assert objective_defaults(override)['minimum_additional_comments']==7

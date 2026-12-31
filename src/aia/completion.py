@@ -4,9 +4,9 @@ from pydantic import Field, model_validator
 from aia.models import Record
 
 PROFILES = {
-    'quick': {'discussion_target': 15, 'search_topics': 3, 'search_pages_per_topic': 1, 'expansion_increment': 15, 'maximum_coverage': 60, 'minimum_additional_comments': 10, 'minimum_additional_videos': 5},
-    'balanced': {'discussion_target': 50, 'search_topics': 6, 'search_pages_per_topic': 2, 'expansion_increment': 50, 'maximum_coverage': 200, 'minimum_additional_comments': 30, 'minimum_additional_videos': 15},
-    'thorough': {'discussion_target': 100, 'search_topics': 10, 'search_pages_per_topic': 3, 'expansion_increment': 100, 'maximum_coverage': 500, 'minimum_additional_comments': 50, 'minimum_additional_videos': 25},
+    'quick': {'discussion_target': 15, 'search_topics': 3, 'search_pages_per_topic': 1, 'expansion_increment': 15, 'maximum_coverage': 100, 'minimum_additional_comments': 15, 'minimum_additional_videos': 5},
+    'balanced': {'discussion_target': 50, 'search_topics': 6, 'search_pages_per_topic': 2, 'expansion_increment': 25, 'maximum_coverage': 300, 'minimum_additional_comments': 50, 'minimum_additional_videos': 20},
+    'thorough': {'discussion_target': 100, 'search_topics': 10, 'search_pages_per_topic': 3, 'expansion_increment': 50, 'maximum_coverage': 750, 'minimum_additional_comments': 100, 'minimum_additional_videos': 40},
 }
 
 

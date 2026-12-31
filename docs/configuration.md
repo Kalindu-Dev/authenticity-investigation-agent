@@ -4,11 +4,11 @@ Depth and completion objectives never automatically raise resource allowances. P
 
 | Profile | Initial coverage | Expansion | Maximum coverage | Additional comments | Additional videos | Search topics/pages |
 |---|---:|---:|---:|---:|---:|---|
-| Quick | 15 | 15 | 60 | 10 | 5 | 3 / 1 |
-| Balanced | 50 | 50 | 200 | 30 | 15 | 6 / 2 |
-| Thorough | 100 | 100 | 500 | 50 | 25 | 10 / 3 |
+| Quick | 15 | 15 | 100 | 15 | 5 | 3 / 1 |
+| Balanced | 50 | 25 | 300 | 50 | 20 | 6 / 2 |
+| Thorough | 100 | 50 | 750 | 100 | 40 | 10 / 3 |
 
-Initial automatic target: 10. Maximum accounts: 20. Ranking: Most likes (`score`). Reserve candidates: up to 3 within the maximum-minus-target room, if included in the approved strategy. Maximum configurable candidate pool is 5,000; the actual pool is limited by the eligible sampled original authors. Manual selection is separate. Fixed coverage stays fixed. Evidence-driven expansion is bounded by maximum coverage and other safeguards.
+Initial automatic target: 10. Maximum accounts: 100. Ranking: Most likes (`score`). Reserve candidates: up to 5 within the maximum-minus-target room, if included in the approved strategy. Maximum configurable candidate pool is 5,000; the actual pool is limited by the eligible sampled original authors. Manual selection is separate. Fixed coverage stays fixed. Evidence-driven expansion is bounded by maximum coverage and other safeguards.
 
 ## Direct AI impact
 
