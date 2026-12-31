@@ -4,9 +4,9 @@ from pydantic import Field, model_validator
 from aia.models import Record
 
 PROFILES = {
-    'quick': {'discussion_target': 15, 'search_topics': 3, 'search_pages_per_topic': 1},
-    'balanced': {'discussion_target': 50, 'search_topics': 6, 'search_pages_per_topic': 2},
-    'thorough': {'discussion_target': 100, 'search_topics': 10, 'search_pages_per_topic': 3},
+    'quick': {'discussion_target': 15, 'search_topics': 3, 'search_pages_per_topic': 1, 'expansion_increment': 15, 'maximum_coverage': 60, 'minimum_additional_comments': 10, 'minimum_additional_videos': 5},
+    'balanced': {'discussion_target': 50, 'search_topics': 6, 'search_pages_per_topic': 2, 'expansion_increment': 50, 'maximum_coverage': 200, 'minimum_additional_comments': 30, 'minimum_additional_videos': 15},
+    'thorough': {'discussion_target': 100, 'search_topics': 10, 'search_pages_per_topic': 3, 'expansion_increment': 100, 'maximum_coverage': 500, 'minimum_additional_comments': 50, 'minimum_additional_videos': 25},
 }
 
 
@@ -16,8 +16,8 @@ def objective_defaults(settings):
         value = getattr(settings, name)
         if value is not None:
             result[name] = value
-    result.update(minimum_additional_comments=settings.minimum_additional_comments,
-                  minimum_additional_videos=settings.minimum_additional_videos)
+    result['maximum_coverage']=max(result['discussion_target'],result['maximum_coverage'])
+    result['reserve_candidates']=settings.reserve_candidates
     return result
 
 
@@ -29,6 +29,9 @@ class CompletionContract(Record):
     minimum_additional_comments: int = Field(ge=0, le=10000)
     minimum_additional_videos: int = Field(ge=0, le=5000)
     full_coverage: bool
+    expansion_increment: int = Field(default=0, ge=0, le=5000)
+    maximum_coverage: int | None = Field(default=None, ge=0, le=5000)
+    reserve_candidates: int = Field(default=0, ge=0, le=100)
 
     @model_validator(mode='after')
     def compatible(self):
@@ -39,7 +42,14 @@ class CompletionContract(Record):
             raise ValueError('Follow-up investigation requires a positive coverage target')
         if bool(self.search_topics)!=bool(self.search_pages_per_topic):
             raise ValueError('Search topics and pages must both be positive or both zero')
-        if self.minimum_additional_videos > self.discussion_target:
+        maximum = self.maximum_coverage if self.maximum_coverage is not None else self.discussion_target
+        if maximum < self.discussion_target:
+            raise ValueError('Maximum coverage cannot be below initial coverage')
+        if self.mode != 'evidence_or_coverage' and (maximum != self.discussion_target or self.expansion_increment):
+            raise ValueError('Expansion requires evidence-driven coverage')
+        if maximum > self.discussion_target and not self.expansion_increment:
+            raise ValueError('Expansion requires a positive increment')
+        if self.minimum_additional_videos > maximum:
             raise ValueError('Additional-video evidence floor exceeds discussion coverage objective')
         return self
 
@@ -52,7 +62,7 @@ def build_contract(settings, plan):
     """
     defaults = objective_defaults(settings)
     original = plan.initial_method == 'original_only'
-    mode = plan.completion_mode or ('original_only' if original else
+    mode = settings.completion_mode or plan.completion_mode or ('original_only' if original else
         'fixed_coverage' if plan.initial_method == 'uploads' and plan.full_coverage else 'evidence_or_coverage')
     if original != (mode == 'original_only'):
         raise ValueError('Completion mode conflicts with the initial method')
@@ -70,7 +80,21 @@ def build_contract(settings, plan):
         raise ValueError('Requested additional evidence is incompatible with original-only discovery')
     if original:
         target = 0
-    return CompletionContract(mode=mode, discussion_target=target,
+        comments=videos=0
+    else:
+        comments=defaults['minimum_additional_comments'] if comments is None else comments
+        videos=defaults['minimum_additional_videos'] if videos is None else videos
+        if not comments and not videos:
+            # A follow-up objective must have some follow-up evidence to justify a model call.
+            comments=1
+
+    maximum=target
+    increment=0
+    if mode=='evidence_or_coverage':
+        maximum=settings.maximum_coverage if settings.maximum_coverage is not None else plan.maximum_coverage if plan.maximum_coverage is not None else max(target,defaults['maximum_coverage'])
+        increment=settings.expansion_increment or plan.expansion_increment or defaults['expansion_increment']
+    reserves=0 if original or not settings.automatic_target else min(max(0,settings.maximum_candidates-settings.automatic_target),settings.reserve_candidates if plan.reserve_candidates is None else min(settings.reserve_candidates,plan.reserve_candidates))
+    return CompletionContract(mode=mode, discussion_target=target, maximum_coverage=maximum, expansion_increment=increment,reserve_candidates=reserves,
         search_topics=defaults['search_topics'] if 'search' in plan.methods else 0,
         search_pages_per_topic=defaults['search_pages_per_topic'] if 'search' in plan.methods else 0,
         minimum_additional_comments=comments, minimum_additional_videos=videos,

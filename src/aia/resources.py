@@ -17,6 +17,10 @@ class Resources:
     model_requests: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    cached_input_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_detail_unknown_requests: int = 0
+    unknown_cache_input_tokens: int = 0
     unknown_model_requests: int = 0
     unresolved_input_estimate: int = 0
     unresolved_output_estimate: int = 0
@@ -124,10 +128,15 @@ class Resources:
         s = self.settings
         if s.input_price is None or s.output_price is None:
             return None
-        return ((self.input_tokens+self.unresolved_input_estimate if inputs is None else inputs) * s.input_price +
-                (self.output_tokens+self.unresolved_output_estimate if outputs is None else outputs) * s.output_price) / 1e6
+        # Without reported cache detail, charge the conservative highest configured rate.
+        worst=max(s.input_price,s.cache_write_price or s.input_price,s.cached_input_price or s.input_price)
+        if inputs is not None or outputs is not None:
+            return ((self.input_tokens+self.unresolved_input_estimate if inputs is None else inputs)*worst+(self.output_tokens+self.unresolved_output_estimate if outputs is None else outputs)*s.output_price)/1e6
+        ordinary=max(0,self.input_tokens-self.cached_input_tokens-self.cache_write_tokens-self.unknown_cache_input_tokens)
+        return (ordinary*s.input_price+self.unknown_cache_input_tokens*worst+self.cached_input_tokens*(s.cached_input_price if s.cached_input_price is not None else s.input_price)+self.cache_write_tokens*(s.cache_write_price if s.cache_write_price is not None else s.input_price)+self.unresolved_input_estimate*worst+(self.output_tokens+self.unresolved_output_estimate)*s.output_price)/1e6
 
     def reserve_model(self, role: str, estimated_input: int):
+        if self.phase=='discovery':raise BudgetExceeded('Model calls are prohibited during deterministic discovery')
         discovery=self.phase!='analysis' and role in {'planning','discovery','strategist','manager','content','factual','patterns'}
         self.check_discovery() if discovery else self.check()
         s = self.settings
@@ -149,7 +158,10 @@ class Resources:
             if discovery and (self.model_requests>=ceiling or used_input>=input_ceiling or used_output+output>output_ceiling):
                 self.discovery_model_blocked = True
             raise BudgetExceeded('Model request or token allowance exhausted')
-        cost = self.cost(used_input + estimated_input, used_output + output)
+        cost = self.cost()
+        if cost is not None:
+            worst=max(s.input_price,s.cache_write_price or s.input_price,s.cached_input_price or s.input_price)
+            cost+=(estimated_input*worst+output*s.output_price)/1e6
         if s.spending_limit is not None and cost > s.spending_limit:
             if role in {'planning','discovery','strategist','manager','content','factual','patterns'}:
                 self.discovery_model_blocked = True
@@ -158,7 +170,7 @@ class Resources:
         self.pending = (role, estimated_input, output)
         self.by_agent.setdefault(role, {'requests':0,'input_tokens':0,'output_tokens':0})['requests'] += 1
 
-    def settle_model(self, inputs: int, outputs: int):
+    def settle_model(self, inputs: int, outputs: int, cached=None, writes=None):
         if not self.pending:
             raise RuntimeError('No pending model request')
         role, _, _ = self.pending
@@ -167,6 +179,12 @@ class Resources:
         self.output_tokens += outputs
         self.by_agent[role]['input_tokens'] += inputs
         self.by_agent[role]['output_tokens'] += outputs
+        unknown=cached is None or writes is None
+        if unknown:self.cache_detail_unknown_requests+=1
+        cached=max(0,min(inputs,int(cached or 0)));writes=max(0,min(inputs-cached,int(writes or 0)))
+        self.cached_input_tokens+=cached;self.cache_write_tokens+=writes
+        if unknown:self.unknown_cache_input_tokens+=inputs-cached-writes
+        for k,v in [('cached_input_tokens',cached),('cache_write_tokens',writes)]:self.by_agent[role][k]=self.by_agent[role].get(k,0)+v
 
     def abandon_model(self):
         if self.pending:
@@ -184,7 +202,7 @@ class Resources:
         usage_by_phase[self.phase]={k:v-self.phase_baseline.get(k,0)+usage_by_phase.get(self.phase,{}).get(k,0) for k,v in self.counters().items()}
         return {'search_requests':self.search_requests,'collection_requests':self.collection_requests,
                 'model_requests':self.model_requests,'input_tokens':self.input_tokens,
-                'output_tokens':self.output_tokens,'unknown_model_requests':self.unknown_model_requests,
+                'output_tokens':self.output_tokens,'cached_input_tokens':self.cached_input_tokens,'cache_write_tokens':self.cache_write_tokens,'cache_detail_unknown_requests':self.cache_detail_unknown_requests,'unknown_cache_input_tokens':self.unknown_cache_input_tokens,'unknown_model_requests':self.unknown_model_requests,
                 'unresolved_input_estimate':self.unresolved_input_estimate,'unresolved_output_estimate':self.unresolved_output_estimate,
                 'tool_calls':self.tool_calls,'estimated_cost_usd':self.cost(),
                 'elapsed_seconds':round(self.elapsed(),2),'clock_paused':self.paused_at is not None,'usage_by_phase':usage_by_phase,

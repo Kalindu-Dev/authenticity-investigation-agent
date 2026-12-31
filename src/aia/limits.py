@@ -8,7 +8,7 @@ class HardLimits:
     input_tokens: int = 200000000
     output_tokens: int = 50000000
     timeout_seconds: int = 86400
-    maximum_candidates: int = 500
+    maximum_candidates: int = 5000
     max_evidence: int = 1000000
     max_videos: int = 10000
     max_output_tokens: int = 128000
