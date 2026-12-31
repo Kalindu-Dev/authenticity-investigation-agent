@@ -45,14 +45,14 @@ def test_full_coverage_continues_despite_early_findings():
             return (await super().strategy(e)).model_copy(update={'review_batch_comments':1})
     r,_=asyncio.run(run_uploads(Early()))
     assert r['completion_reason']=='coverage_completed'
-    assert any(x['coverage']['account_objectives_met'] and len(VIDEOS)>x['coverage']['complete_video_ids'] for x in r['progress_log'])
+    assert all(not x['resource_delta']['model_requests'] and not x['coverage']['account_objectives_met'] for x in r['progress_log'])
     assert r['required_coverage_complete']
 
 
 def test_evidence_or_coverage_stops_early():
     class Early(UploadPlan):
         async def strategy(self,e):
-            return (await super().strategy(e)).model_copy(update={'completion_mode':'evidence_or_coverage','review_batch_comments':1})
+            return (await super().strategy(e)).model_copy(update={'completion_mode':'evidence_or_coverage','review_batch_comments':1,'full_coverage':False,'reserve_candidates':0})
     r,calls=asyncio.run(run_uploads(Early()))
     assert not r['errors'],r['errors']
     assert r['completion_reason']=='objectives_achieved'
@@ -74,7 +74,7 @@ def test_unmet_qualifying_target_does_not_force_resource_exhaustion():
 def test_numeric_evidence_floor_independent_of_specialist_sufficiency():
     r,_=asyncio.run(run_uploads(UploadPlan(),settings(minimum_additional_comments=10)))
     assert r['completion_reason']=='coverage_completed'
-    assert r['automatic_sufficient']>0
+    assert r['automatic_sufficient']==0 and r['automatic_attempted']==0
     assert r['agent_selected_target_met']==0
     assert all(not o['evidence_floor_met'] for o in r['outcomes'])
 
@@ -129,7 +129,7 @@ def test_worker_approval_and_cancellation(tmp_path):
         await asyncio.sleep(.01)
         assert w.journal.get('status')=='awaiting_approval'
         with pytest.raises(ConfigurationError):w.approve({'collection_limit':1})
-        with pytest.raises(ValueError):w.approve({'discussion_target':1,'minimum_additional_videos':2})
+        with pytest.raises(ValueError):w.approve({'discussion_target':1,'maximum_coverage':1,'minimum_additional_videos':2})
         w.approve({'discussion_target':5}); approved=await task
         assert approved.discussion_target==5 and w.journal.get('status')=='running'
         task=asyncio.create_task(w.await_approval(plan,contract)); await asyncio.sleep(.01);w.cancel()

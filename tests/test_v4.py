@@ -146,7 +146,7 @@ def test_collective_single_discussion_observations_valid_but_not_recurring_group
 
 
 @pytest.mark.asyncio
-async def test_collective_summary_only_repair_is_bounded_and_disclosed():
+async def test_collective_targeted_repair_is_bounded_and_disclosed():
     class InvalidThenSummary(Baseline):
         calls=0
         async def collective(self,e,targets,repair=None):
@@ -158,7 +158,7 @@ async def test_collective_summary_only_repair_is_bounded_and_disclosed():
             bad=first.model_copy(update={'discussion_keys':first.discussion_keys[:1]})
             return out.model_copy(update={'findings':[bad]}),visible
     s=cfg();backend=InvalidThenSummary();report=await Investigation(s,Demo(),backend,Resources(s)).execute('demo-original')
-    assert backend.calls==3 and report['collective_status']=='summary only after repair'
+    assert backend.calls==1 and report['collective_status']=='partial'
     assert report['collective']['findings']==[] and not report['errors']
 
 
@@ -180,9 +180,9 @@ def test_daily_safeguard_atomic_under_concurrent_reservations(tmp_path):
 
 
 def test_collective_prompt_matches_signal_specific_validator_and_summary_repair():
-    from aia.agents.prompts import COLLECTIVE, MANAGER
-    for instruction in ('discussion_key','at least two distinct discussions','observed direct interaction','SUMMARY ONLY','empty findings list'):
+    from aia.agents.prompts import COLLECTIVE, STRATEGIST
+    for instruction in ('discussion_key','at least two distinct discussions','observed direct interaction','targeted repair','empty findings list'):
         assert instruction in COLLECTIVE
-    assert 'required videos' in MANAGER
+    assert 'No AI calls during discovery' in STRATEGIST
 
 

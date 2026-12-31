@@ -106,7 +106,7 @@ def test_search_permutation_dedup_preserves_operators():
     assert query_key('"skin collagen"')!=query_key('"collagen skin"')
 
 
-def test_repair_path_runs_once_and_preserves_validation():
+def test_inconsistent_confidence_is_corrected_without_paid_repair():
     # A scripted backend exercises orchestration without real API calls.
     class FakeLive(Demo):
         async def search(self,q,limit,**kwargs): return await super().search(q,limit)
@@ -120,7 +120,7 @@ def test_repair_path_runs_once_and_preserves_validation():
             return out.model_copy(update={'review_level':ReviewLevel.INSUFFICIENT,'confidence':Confidence.HIGH}),visible
     s=cfg(automatic_target=1,maximum_candidates=1)
     backend=Repair(); report=asyncio.run(Investigation(s,FakeLive(),backend,Resources(s)).execute('demo-original'))
-    assert backend.repairs==1
+    assert backend.repairs==0
     assert report['outcomes'][0]['analysis_status']=='complete'
 
 

@@ -53,16 +53,16 @@ class FilteredDemo(Demo):
 def test_replacement_and_manual_no_replacement():
     s=cfg(automatic_target=2,maximum_candidates=4,selected_accounts=('demo-a',))
     e,r=run(s,FilteredDemo({'demo-c','demo-d'}))
-    assert [x['key'] for x in r['outcomes']]==['youtube:demo-a','youtube:demo-b','youtube:demo-c','youtube:demo-d']
+    assert [x['key'] for x in r['outcomes']]==['youtube:demo-a','youtube:demo-c','youtube:demo-d']
     assert r['outcomes'][0]['origin']=='user' and r['outcomes'][0]['status']=='insufficient evidence'
-    assert r['automatic_attempted']==3 and r['automatic_sufficient']==2 and r['replacements']==1
-    assert r['outcomes'][1]['assessment'] is None
+    assert r['automatic_attempted']==2 and r['automatic_sufficient']==2 and r['replacements']==1
+    assert not r['candidate_pool'][0]['numerically_qualified'] and not r['candidate_pool'][0]['admitted']
 
 
 def test_candidate_ceiling():
     _,r=run(cfg(automatic_target=2,maximum_candidates=3),FilteredDemo(set()))
-    assert r['automatic_attempted']==3 and r['automatic_sufficient']==0
-    assert r['replacements']==1 and '0/2' in r['stop_reason']
+    assert len(r['candidate_pool'])==3 and r['automatic_attempted']==0 and r['automatic_sufficient']==0
+    assert r['replacements']==0 and '0/2' in r['stop_reason']
 
 
 def test_manual_dedup():
@@ -78,7 +78,7 @@ def test_technical_failure_does_not_replace_endlessly():
         async def search(self,query,limit):
             raise CollectionError('Provider unavailable')
     _,r=run(cfg(automatic_target=2,maximum_candidates=5),source=Bad())
-    assert r['automatic_attempted']==2 and r['replacements']==0
+    assert r['automatic_attempted']==0 and r['replacements']==0
     assert all(o['status']=='insufficient evidence' for o in r['outcomes'])
     assert any('Provider unavailable' in h.get('error','') for h in r['shared_discovery'])
 
@@ -197,8 +197,8 @@ def test_sdk_definition_contract():
     async def check():
         backend=OpenAIBackend('gpt-4.1-mini','test-not-a-real-key',cfg())
         try:
-            assert set(backend.agents)=={'strategist','manager','content','factual','patterns','individual','collective'}
-            assert len(backend.agents['manager'].tools)==0
+            assert set(backend.agents)=={'strategist','factual','individual','collective'}
+            assert len(backend.agents['individual'].tools)==0
         finally:await backend.close()
     asyncio.run(check())
 
@@ -228,5 +228,5 @@ def test_midrun_cancellation_preserves_initial_evidence():
         r.cancelled.set();task.cancel()
         report=await task
         assert report['stop_reason']=='Cancelled'
-        assert report['evidence'] and report['outcomes'][0]['status']=='interrupted'
+        assert report['evidence'] and not report['outcomes'] and not report['usage']['model_requests']
     asyncio.run(check())

@@ -85,7 +85,7 @@ def test_preceding_upload_window_no_search_complete_replies():
 
 class QualifyingPlan(UploadPlan):
     async def strategy(self,e):
-        return (await super().strategy(e)).model_copy(update={'specialists':['factual'],'qualifying_specialists':['factual'],'target_mode':'qualifying_findings','review_batch_comments':1})
+        return (await super().strategy(e)).model_copy(update={'specialists':['factual'],'qualifying_specialists':['factual'],'target_mode':'qualifying_findings','review_batch_comments':1,'final_individual':False})
 
     async def review(self,e,account,role,records,previous,final=False,repair=None):
         qualifies=account.native_id==REPLACEMENT and any('qualifying claim' in r.comment.text for r in records)
@@ -205,14 +205,14 @@ def test_search_pagination_same_scope_and_cache():
 def test_original_only_strategy_no_collection_or_final_synthesis():
     class Original(QualifyingPlan):
         async def strategy(self,e):
-            return (await super().strategy(e)).model_copy(update={'methods':['original_only'],'initial_method':'original_only','initial_upload_count':0,'scope':'original_channel','included_coverage_target':0,'full_coverage':False,'final_individual':False,'final_collective':False})
+            return (await super().strategy(e)).model_copy(update={'methods':['original_only'],'initial_method':'original_only','initial_upload_count':0,'scope':'original_channel','included_coverage_target':0,'full_coverage':False,'final_individual':False,'final_collective':False,'minimum_additional_comments':0,'minimum_additional_videos':0})
         async def review(self,e,account,role,records,previous,final=False,repair=None):
             row=records[0];yes=account.native_id==REPLACEMENT
             return EvidenceReview(status='sufficient',qualifying='yes' if yes else 'no',summary='Scripted original discussion review',citations=[Citation(evidence_id=row.evidence_id,quote=row.comment.text)],source_urls=[SOURCE] if yes else [],gaps=[]),{r.evidence_id for r in records},{SOURCE} if yes else set()
     report,calls=asyncio.run(run_uploads(Original()))
     assert not report['errors'] and not calls
     assert report['agent_selected_target_met']==1 and report['replacements']==1
-    assert all(o['analysis_status']=='not requested' for o in report['outcomes'])
+    assert all(o['analysis_status']=='complete' and o['assessment'] is None for o in report['outcomes'])
 
 
 def test_streamlit_objective_and_independent_settings(monkeypatch,tmp_path):
@@ -231,8 +231,8 @@ def test_streamlit_objective_and_independent_settings(monkeypatch,tmp_path):
     next(x for x in at.button if x.label=='Load video').click().run()
     assert not at.exception
     assert next(x for x in at.button if x.label=='Plan investigation').disabled
-    next(x for x in at.text_area if x.label=='What do you want to find?').set_value('Examine prior discussions').run()
+    next(x for x in at.text_area if x.label=='What do you want to find out?').set_value('Examine prior discussions').run()
     assert not next(x for x in at.button if x.label=='Plan investigation').disabled
     old=next(x for x in at.number_input if x.label=='YouTube collection requests').value
-    next(x for x in at.number_input if x.label=='Target accounts').set_value(1).run()
+    next(x for x in at.number_input if x.label=='Initial target').set_value(1).run()
     assert next(x for x in at.number_input if x.label=='YouTube collection requests').value==old
