@@ -1,6 +1,6 @@
 # Authenticity Investigation Agent — v0.6.0
 
-AIA is a local investigation workspace for YouTube discussions. It plans from a natural-language objective, collects fresh evidence using deterministic Python, and analyzes the qualified evidence with OpenAI models. It reports observed patterns, uncertainty, coverage and citations, not verified identities or calibrated probabilities of authenticity.
+AIA is a locally run multi-Agent based tool to analyze YouTube comments and find potential bot accounts that could be used to manipulate the public or for financial gains. After a video URL and what to investigate is submitted by a user, the Strategist Agent analyzes everything including the user input given in natural language and creates a comprehensive plan for the whole investigation.  It gives structured output for the python based evidence collection and also natural language prompts for the other 3 Agents: Account Analyst, Fact Checker, Collective Analyst. They analyce the collected evidence (A Large collection of past comments by the account) and determines whether there's any evidence of harmful or misleading behavior such as spreading misinformation, public opinion manipulation, trolling, and coordinated product marketing. 
 
 ## Install and run
 
