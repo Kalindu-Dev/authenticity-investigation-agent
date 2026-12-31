@@ -53,7 +53,32 @@ def activity_html(label,kind,completed,active):
         icon='<path d="m6 12 4 4 8-9"/>' if i<completed else ICONS[i]
         left=green if 0<i<=completed else neutral
         right=green if i<min(completed,4) else neutral
-        stages.append(f'<div class="aia-stage"><div class="aia-track"><i style="background:{left}"></i><span style="background:{bg};color:{ink}"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">{icon}</svg></span><i style="background:{right}"></i></div><div>{name}</div></div>')
+        stages.append(f'<div class="aia-stage"><div class="aia-track"><i style="background:{left}"></i><span style="background:{bg};color:{ink}"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">{icon}</svg></span><i style="background:{right}"></i></div><div>{name}</div></div>')
     return '''<style>
-.aia-activity{padding:12px 0 16px;text-align:center}.aia-ring{width:100px;height:100px;display:block;margin:0 auto}.aia-ring .motion{transform-origin:50px 50px}.aia-ring.run .motion{animation:aiaSpin 1.8s linear infinite}.aia-ring.collect .motion{animation:aiaSpin 1.2s linear infinite}.aia-ring.wait .motion{animation:aiaPulse 2.4s ease-in-out infinite}@keyframes aiaSpin{to{transform:rotate(360deg)}}@keyframes aiaPulse{0%,100%{opacity:.25;transform:scale(.94)}50%{opacity:1;transform:scale(1)}}@media(prefers-reduced-motion:reduce){.aia-ring .motion{animation:none!important}}.aia-status{height:34px;margin:6px 0 18px;font-size:18px;font-weight:600}.aia-stages{display:flex;border-block:1px solid #e5e7eb;padding:22px 0 20px}.aia-stage{flex:1;min-width:0;text-align:center;font-size:14px;color:#657181}.aia-track{display:flex;align-items:center;margin-bottom:6px}.aia-track i{height:2px;flex:1}.aia-track span{width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center}.aia-track svg{display:block}
-</style>'''+f'<div class="aia-activity" role="status" aria-label="{label or "Idle"}"><svg class="aia-ring {kind}" viewBox="0 0 100 100" aria-hidden="true">{circle}</svg><div class="aia-status" style="color:{color}">{label}</div><div class="aia-stages">{"".join(stages)}</div></div>'
+/* The heading, activity indicator and stage tracker form one section. */
+.aia-activity{box-sizing:border-box;margin:36px 0 12px;padding:24px 24px 20px;
+    border:1px solid #e0e5eb;border-radius:12px;text-align:center;background:#fff}
+.aia-activity h2.aia-activity-heading{margin:0 0 30px;padding:0;
+    font-size:23px;font-weight:600;line-height:1.4;color:#303b49;letter-spacing:0}
+.aia-ring{width:100px;height:100px;display:block;margin:0 auto}
+.aia-ring .motion{transform-origin:50px 50px}
+.aia-ring.run .motion{animation:aiaSpin 1.8s linear infinite}
+.aia-ring.collect .motion{animation:aiaSpin 1.2s linear infinite}
+.aia-ring.wait .motion{animation:aiaPulse 2.4s ease-in-out infinite}
+@keyframes aiaSpin{to{transform:rotate(360deg)}}
+@keyframes aiaPulse{0%,100%{opacity:.25;transform:scale(.94)}50%{opacity:1;transform:scale(1)}}
+@media(prefers-reduced-motion:reduce){.aia-ring .motion{animation:none!important}}
+.aia-status{height:30px;margin:8px 0 14px;font-size:19px;font-weight:600;line-height:30px}
+.aia-stages{display:flex;border-top:1px solid #e5e7eb;padding:20px 0 2px}
+.aia-stage{flex:1;min-width:0;text-align:center;font-size:16px;line-height:1.4;color:#657181}
+.aia-track{display:flex;align-items:center;margin-bottom:8px}
+.aia-track i{height:2px;flex:1}
+.aia-track span{width:32px;height:32px;flex-shrink:0;border-radius:50%;display:flex;align-items:center;justify-content:center}
+.aia-track svg{display:block}
+@media(max-width:600px){
+    .aia-activity{margin-top:28px;padding:20px 10px 16px}
+    .aia-activity h2.aia-activity-heading{font-size:21px;margin-bottom:26px}
+    .aia-stage{font-size:12px;overflow-wrap:anywhere}
+    .aia-track span{width:28px;height:28px}
+}
+</style>'''+f'<section class="aia-activity" aria-label="Investigation Status"><h2 class="aia-activity-heading">Investigation Status</h2><div role="status" aria-label="{label or "Idle"}"><svg class="aia-ring {kind}" viewBox="0 0 100 100" aria-hidden="true">{circle}</svg><div class="aia-status" style="color:{color}">{label}</div><div class="aia-stages">{"".join(stages)}</div></div></section>'
