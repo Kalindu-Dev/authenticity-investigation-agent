@@ -9,12 +9,20 @@ from aia.resources import Resources
 class JsonClient:
     ENDPOINTS = {'search','videos','commentThreads','comments','channels','playlistItems'}
 
-    def __init__(self, client: httpx.AsyncClient, budget: Resources, key: str):
+    def __init__(self, client: httpx.AsyncClient, budget: Resources, key: str, cache=None):
         self.client, self.budget, self.key = client, budget, key
+        self.cache=cache
 
     async def get(self, endpoint, params):
         if endpoint not in self.ENDPOINTS:
             raise CollectionError('Invalid API endpoint')
+        self.budget.check_discovery() if self.budget.phase=='discovery' else self.budget.check()
+        if self.cache is not None:
+            cached=self.cache.get(endpoint,params)
+            if cached is not None:
+                key='http:'+endpoint
+                self.budget.cache_hits[key]=self.budget.cache_hits.get(key,0)+1
+                return cached
         for attempt in range(self.budget.settings.retries + 1):
             self.budget.reserve_api(endpoint == 'search', endpoint)
             try:
@@ -51,8 +59,9 @@ class JsonClient:
                 raise CollectionError(f'YouTube {endpoint}: HTTP {response.status_code} ({reason}; attempt {attempt+1})')
             try:
                 result = response.json()
-                if not isinstance(result,dict):
+                if not isinstance(result,dict) or 'error' in result:
                     raise ValueError
+                if self.cache is not None:self.cache.put(endpoint,params,result)
                 return result
             except ValueError:
                 raise CollectionError('YouTube returned invalid JSON') from None
