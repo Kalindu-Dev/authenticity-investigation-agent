@@ -1,5 +1,6 @@
 """Export JSON and self-contained escaped HTML, without external scripts."""
 import json
+from aia.presentation import assessment_label
 from jinja2 import Environment, BaseLoader, select_autoescape
 
 TEMPLATE = '''<!doctype html><html lang="en"><meta charset="utf-8"><title>AIA report</title>
@@ -11,14 +12,14 @@ TEMPLATE = '''<!doctype html><html lang="en"><meta charset="utf-8"><title>AIA re
 {% if r.limiting_resources is defined and r.limiting_resources %}<p>Reached limits: {{r.limiting_resources|join(', ')}}</p>{% endif %}
 {% if r.plan %}<h2>Investigation strategy</h2><p>{{r.plan.objective|default(r.settings.instructions)}}</p><details open><summary>Structured strategy</summary><pre>{{r.plan|tojson(indent=2)}}</pre></details>{% endif %}
 {% if r.agent_selected_target_met is defined %}<p>Agent-selected target met: {{r.agent_selected_target_met}} / {{r.settings.automatic_target}}</p>{% endif %}
-{% if r.strategy_decisions is defined %}<details><summary>Manager decisions</summary><pre>{{r.strategy_decisions|tojson(indent=2)}}</pre></details>{% endif %}
+{% if r.strategy_decisions is defined %}<details><summary>Deterministic collection operations</summary><pre>{{r.strategy_decisions|tojson(indent=2)}}</pre></details>{% endif %}
 <details><summary>Approved settings and resource allowances</summary><pre>{{r.settings|tojson(indent=2)}}</pre></details>
 <h2>Limitations</h2>{% for item in r.limitations+r.errors %}<p>{{item}}</p>{% endfor %}
-<h2>Individual observations</h2>{% for item in r.outcomes %}<article><b>{{item.account.display_name}}</b> — {{'Included' if item.origin=='user' else 'Agent-selected'}} / {{item.status}}
+<h2>Investigation Findings Overview</h2>{% for item in r.outcomes %}{% set label,color=assessment_label(item,r) %}<article><b>{{item.account.display_name}}</b> — {{'Included' if item.origin=='user' else 'Agent-selected'}}<p style="font-weight:600;color:{{color}}">● {{label}}</p>
 <p>{{item.additional_comments}} additional comments in {{item.additional_videos}} videos.</p>{% for error in item.errors %}<p>{{error}}</p>{% endfor %}
 {% if item.qualifying is defined %}<p>Qualifying findings: {{item.qualifying}} · Final assessment: {{item.analysis_status|default('not run')}}</p>{% endif %}
 {% if item.specialist_reviews is defined and item.specialist_reviews %}<details open><summary>Specialist evidence reviews</summary>{% for x in item.specialist_reviews %}<h3>{{x.specialist}} — {{x.review.status}} / {{x.review.qualifying}}</h3><p>{{x.review.summary}}</p>{% for c in x.review.citations %}<blockquote>{{c.quote}} <small>{{c.evidence_id}}</small></blockquote>{% endfor %}{% for u in x.review.source_urls %}<p><a href="{{u}}" rel="noreferrer">{{u}}</a></p>{% endfor %}{% for g in x.review.gaps %}<p><small>{{g}}</small></p>{% endfor %}{% endfor %}</details>{% endif %}
-{% if item.assessment %}<p>{{item.assessment.summary}}</p>{% for f in item.assessment.findings %}<h3>{{f.signal}}</h3><p>{{f.observation}}</p><p>{{f.interpretation}}</p>{% for c in f.citations %}<blockquote>{{c.quote}} <small>{{c.evidence_id}}</small></blockquote>{% endfor %}{% for l in f.limitations %}<p><small>{{l}}</small></p>{% endfor %}{% endfor %}{% endif %}
+{% if item.assessment %}<p>{{item.assessment.summary}}</p>{% for l in item.assessment.limitations %}<p><small>{{l}}</small></p>{% endfor %}{% for f in item.assessment.findings %}<h3>{{f.signal}}</h3><p>{{f.observation}}</p><p>{{f.interpretation}}</p>{% for c in f.citations %}<blockquote>{{c.quote}} <small>{{c.evidence_id}}</small></blockquote>{% endfor %}{% for l in f.limitations %}<p><small>{{l}}</small></p>{% endfor %}{% endfor %}{% endif %}
 {% if r.shared_discovery is defined %}<p><small>See the shared discovery history for collection operations.</small></p>{% if item.final_additional_comments != item.additional_comments %}<p>Final evidence after later shared collection: {{item.final_additional_comments}} comments / {{item.final_additional_videos}} videos.</p>{% endif %}{% else %}<details><summary>Discovery attempts</summary><pre>{{item.discovery|tojson(indent=2)}}</pre></details>{% endif %}</article>{% endfor %}
 <h2>Collective observations</h2>{% if r.collective %}{% if r.collective_status is defined %}<p><small>{{r.collective_status}}</small></p>{% endif %}<p>{{r.collective.summary}}</p>{% for f in r.collective.findings %}<article><b>{{f.signal}}</b><p>{{f.observation}}</p><p>{{f.interpretation}}</p>{% for c in f.citations %}<blockquote>{{c.quote}} <small>{{c.evidence_id}}</small></blockquote>{% endfor %}{% for l in f.limitations %}<p><small>{{l}}</small></p>{% endfor %}</article>{% endfor %}{% else %}<p>No completed collective assessment.</p>{% endif %}
 {% if r.shared_discovery is defined %}<details><summary>Shared discovery history</summary><pre>{{r.shared_discovery|tojson(indent=2)}}</pre></details>{% endif %}<h2>Coverage and resource use</h2>{% if r.schema_version >= 4 %}<p>Examined counts describe unique returned comments. Retained counts include matching eligible accounts and limited reply context; they need not equal exported evidence counts. Top-level exhaustion does not imply complete reply coverage. Provider comment totals are not a top-level-thread denominator.</p>{% if r.discovery_summary is defined %}<pre>{{r.discovery_summary|tojson(indent=2)}}</pre>{% endif %}{% endif %}<pre>{{r.coverage|tojson(indent=2)}}</pre><pre>{{r.usage|tojson(indent=2)}}</pre>
@@ -32,4 +33,4 @@ def json_report(report):
 
 def html_report(report):
     env=Environment(loader=BaseLoader(),autoescape=select_autoescape(default_for_string=True,default=True))
-    return env.from_string(TEMPLATE).render(r=report)
+    return env.from_string(TEMPLATE).render(r=report,assessment_label=assessment_label)
