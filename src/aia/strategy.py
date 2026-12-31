@@ -47,8 +47,15 @@ class Strategy(Record):
     rationale: str
     completion_mode: Literal['fixed_coverage', 'evidence_or_coverage', 'original_only'] | None = None
     discussion_target: int | None = None
-    minimum_additional_comments: int = 0
-    minimum_additional_videos: int = 0
+    minimum_additional_comments: int | None = None
+    minimum_additional_videos: int | None = None
+
+    expansion_increment: int | None = None
+    maximum_coverage: int | None = None
+    reserve_candidates: int | None = None
+    account_analysis_instructions: str = ''
+    factual_analysis_instructions: str = ''
+    collective_analysis_instructions: str = ''
 
     @model_validator(mode='after')
     def validate_plan(self):
@@ -56,9 +63,11 @@ class Strategy(Record):
             raise ValueError('Objective, coverage and evidence criteria must be explicit')
         if self.initial_method not in self.methods or not self.specialists:
             raise ValueError('Initial method and specialists must be declared')
+        if 'original_only' in self.methods and len(set(self.methods))!=1:
+            raise ValueError('Original-only cannot be mixed with follow-up methods')
         if 'uploads' in self.methods and not 1 <= self.initial_upload_count <= 5000:
             raise ValueError('Uploads require a positive initial coverage target')
-        if self.initial_method=='search' and (not self.queries or not self.queries[0].strip()):
+        if 'search' in self.methods and (not self.queries or not self.queries[0].strip()):
             raise ValueError('Initial search requires a query')
         if not set(self.qualifying_specialists)<=set(self.specialists):
             raise ValueError('Qualifying specialists must be selected specialists')

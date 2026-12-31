@@ -49,6 +49,12 @@ def validate_account(assessment: AccountAssessment, target: str, store: Evidence
         raise EvidenceError("A concerning assessment must include evidence-backed findings")
     if assessment.review_level == ReviewLevel.INSUFFICIENT and assessment.confidence == Confidence.HIGH:
         raise EvidenceError("Insufficient evidence cannot have high assessment confidence")
+    if len(assessment.factual_claims)>12:raise EvidenceError('Too many factual claims')
+    for claim in assessment.factual_claims:
+        _nonempty(claim.claim,'Factual claim',1000)
+        _citations(claim.citations,store,{target},visible)
+    if assessment.qualifying=='yes' and not assessment.findings and not assessment.factual_claims:
+        raise EvidenceError('Qualifying finding requires cited evidence')
     for finding in assessment.findings:
         validate_finding(finding, store, {target}, visible)
 

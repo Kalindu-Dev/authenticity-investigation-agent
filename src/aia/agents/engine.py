@@ -75,7 +75,7 @@ class Baseline:
             stages=['Collect','Review','Summarize'],specialists=['patterns'],
             evidence_criteria='A fictional follow-up statement is needed for a repeated-participation assessment.',
             qualifying_criteria='Not applicable in the offline assessment exercise.',target_mode='assessment',qualifying_specialists=[],
-            review_batch_comments=5,review_interval_videos=5,included_effort_plan='Review the available fixture',included_coverage_target=0,candidate_priority=[],final_individual=True,final_collective=True,rationale='Offline fixture only')
+            review_batch_comments=5,review_interval_videos=5,included_effort_plan='Review the available fixture',included_coverage_target=0,candidate_priority=[],final_individual=True,final_collective=True,rationale='Offline fixture only',minimum_additional_comments=1,minimum_additional_videos=1)
 
     async def manage(self,e,state):
         from aia.strategy import ManagerDecision

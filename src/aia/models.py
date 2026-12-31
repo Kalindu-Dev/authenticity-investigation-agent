@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -210,6 +210,11 @@ class Finding(Record):
     limitations: list[str]
 
 
+class FactualClaim(Record):
+    claim: str
+    citations: list[Citation]
+
+
 class AccountAssessment(Record):
     account_key: str
     review_level: ReviewLevel
@@ -217,6 +222,8 @@ class AccountAssessment(Record):
     summary: str
     findings: list[Finding]
     limitations: list[str]
+    qualifying: Literal['yes','no','undetermined'] = 'undetermined'
+    factual_claims: list[FactualClaim] = Field(default_factory=list)
 
 
 class CollectiveFinding(Record):
@@ -241,3 +248,11 @@ class EvidenceRecord(Record):
     collected_at: datetime
 
 
+
+
+class AccountFindingRepair(Record):
+    findings: list[Finding]
+
+
+class CollectiveFindingRepair(Record):
+    findings: list[CollectiveFinding]
