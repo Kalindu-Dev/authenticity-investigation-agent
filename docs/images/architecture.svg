@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="652" viewBox="0 0 920 652" role="img" aria-labelledby="title desc">
+  <title id="title">AIA multi-agent investigation architecture</title>
+  <desc id="desc">A video URL and instructions go to the Strategist Agent, followed by optional user approval. The Python collector uses the YouTube API and a temporary SQLite evidence store, expands coverage and applies minimum evidence requirements. Comments, metadata and agent instructions guide the Account Analyst Agent, Fact Checking Agent when relevant, and Collective Analyst when applicable. Python validates findings, sources and the final report.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#68717d"/></marker>
+    <g id="agent-icon" stroke="#426a96" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="4" y="6" width="16" height="14" rx="3"/>
+      <path d="M12 6V3 M10.5 3h3 M2 11v5 M22 11v5 M9 16h6"/>
+      <circle cx="9" cy="11.5" r="1" fill="#426a96" stroke="none"/>
+      <circle cx="15" cy="11.5" r="1" fill="#426a96" stroke="none"/>
+    </g>
+    <style>
+      text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;fill:#242a32;font-size:16px}
+      .heading{font-size:18px;font-weight:700}.small{font-size:14.5px;fill:#535d69}.note{font-size:12px;fill:#68717d}.label{font-size:12px;font-weight:700;letter-spacing:1.3px;fill:#535d69}.center{text-anchor:middle}.connector{stroke:#68717d;stroke-width:1.7;fill:none;marker-end:url(#arrow);stroke-linecap:round;stroke-linejoin:round}.box{fill:#fff;stroke:#cdd2d8;stroke-width:1.2}.agent{fill:#f1f5f9;stroke:#a5b8ce;stroke-width:1.3}.group{fill:#f7f8fa;stroke:#d5d9df;stroke-width:1.2}
+    </style>
+  </defs>
+  <rect x="1" y="1" width="918" height="650" rx="15" fill="#fff" stroke="#d5d9df" stroke-width="1.5"/>
+  <!-- Plan -->
+  <text x="28" y="28" class="label">PLAN</text>
+  <rect x="28" y="42" width="224" height="102" rx="9" class="box"/>
+  <text x="140" y="86" class="heading center">Investigation input</text>
+  <text x="140" y="109" class="small center">Video URL + Instructions</text>
+  <path d="M252 93 H280" class="connector"/>
+  <rect x="282" y="42" width="356" height="102" rx="9" class="agent"/>
+  <use href="#agent-icon" x="448" y="50" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#agent-icon"/>
+  <text x="460" y="103" class="heading center">Strategist Agent</text>
+  <text x="460" y="124" class="small center">Discovery plan + agent instructions</text>
+  <path d="M638 93 H666" class="connector"/>
+  <rect x="668" y="42" width="224" height="102" rx="9" class="box"/>
+  <text x="780" y="86" class="heading center">Review</text>
+  <text x="780" y="109" class="small center">User approval (optional)</text>
+  <path d="M780 144 V161 H460 V179" class="connector"/>
+  <!-- Collect -->
+  <rect x="28" y="182" width="864" height="156" rx="11" class="group"/>
+  <text x="47" y="206" class="label">COLLECT</text>
+  <rect x="47" y="229" width="178" height="91" rx="8" class="box"/>
+  <text x="136" y="260" class="heading center">YouTube API</text>
+  <text x="136" y="282" class="small center">Videos, comments</text>
+  <text x="136" y="300" class="small center">and replies</text>
+  <path d="M225 274 H249" class="connector" marker-start="url(#arrow)"/>
+  <rect x="252" y="219" width="416" height="111" rx="9" class="box"/>
+  <text x="460" y="244" class="heading center">Python collector</text>
+  <text x="460" y="267" class="small center">Match accounts · Collect comments</text>
+  <text x="460" y="288" class="small center">Deduplicate · Expand coverage</text>
+  <text x="460" y="309" class="small center">Apply minimum evidence requirements</text>
+  <path d="M668 274 H692" class="connector" marker-start="url(#arrow)"/>
+  <rect x="695" y="229" width="178" height="91" rx="8" class="box"/>
+  <text x="784" y="261" class="heading center">SQLite cache</text>
+  <text x="784" y="283" class="small center">Temporary</text>
+  <text x="784" y="301" class="small center">Evidence Store</text>
+  <path d="M460 338 V368" class="connector"/>
+  <!-- Analyze -->
+  <rect x="28" y="371" width="864" height="182" rx="11" class="group"/>
+  <text x="47" y="395" class="label">ANALYZE</text>
+  <text x="873" y="395" class="small" text-anchor="end">Comments and Metadata + Agent Instructions</text>
+  <rect x="47" y="411" width="260" height="124" rx="9" class="agent"/>
+  <use href="#agent-icon" x="165" y="419" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#agent-icon"/>
+  <text x="177" y="469" class="heading center">Account Analyst Agent</text>
+  <text x="177" y="490" class="small center">Examines each account’s</text>
+  <text x="177" y="508" class="small center">commenting patterns</text>
+  <rect x="330" y="411" width="260" height="124" rx="9" class="agent"/>
+  <use href="#agent-icon" x="448" y="419" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#agent-icon"/>
+  <text x="460" y="469" class="heading center">Fact Checking Agent</text>
+  <text x="460" y="490" class="small center">Checks factual claims</text>
+  <text x="460" y="513" class="note center">When relevant</text>
+  <rect x="613" y="411" width="260" height="124" rx="9" class="agent"/>
+  <use href="#agent-icon" x="731" y="419" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#agent-icon"/>
+  <text x="743" y="469" class="heading center">Collective Analyst</text>
+  <text x="743" y="490" class="small center">Compares account behavior</text>
+  <text x="743" y="513" class="note center">When applicable</text>
+  <path d="M460 553 V583" class="connector"/>
+  <!-- Report -->
+  <rect x="28" y="586" width="864" height="47" rx="9" class="box"/>
+  <text x="47" y="614" class="label">REPORT</text>
+  <text x="140" y="614" font-size="15" font-weight="600" style="font-size:15px;font-weight:600">Python validation</text>
+  <path d="M286 609 H314" class="connector"/>
+  <text x="330" y="605" class="small">Findings with reasoning · Sources</text>
+  <text x="330" y="623" class="small">Coverage · Limitations · Execution trace</text>
+</svg>
