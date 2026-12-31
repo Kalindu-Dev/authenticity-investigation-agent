@@ -1,27 +1,25 @@
-# Live-run measurements for later tuning
+# Measurement and billing — v0.6.0
 
-Schema 6 reports preserve raw counters alongside calculated ratios. They are for human comparison, not automatic configuration. Save the final JSON and HTML for every run, including negative or interrupted runs. Prefer comparing investigations of the same method, scope, target mode, model, original sample, depth and qualifying criteria. A positive finding is not ground truth; assess actual evidence quality and coverage separately.
+The v0.5.1 live baseline recorded 119 requests, 1,034,949 input tokens and 50,526 output tokens. The supplied December 29 usage and cost exports reconciled aggregate usage and approximately $1.546227 charged. The run reported no cached-input hits. Ten Manager decisions selected already approved sequential batches. These historical observations motivate the new architecture; they are not measured v0.6.0 results.
 
-| Report field | Purpose |
-|---|---|
-| `settings`, `objective_defaults`, `plan` | User inputs, starting profile values and strategist proposal |
-| `proposed_completion_contract`, `approved_completion_contract` | Effective objective values before and after approval |
-| `discovery_completion`, `completion_progress` | State at discovery stop and after final evidence review |
-| `completion_reason`, `final_objectives_achieved`, `finalization_status` | Distinguish discovery boundary, final account/coverage attainment and synthesis completion |
-| `limiting_resources`, `analysis_resource_errors` | Reached or blocking safeguards |
-| `coverage`, `discovery_summary` | Actual per-video pages, missing replies, complete/partial scans, matching and retained records |
-| `outcomes` | Included/agent-selected outcomes, numerical floor and current specialist status, qualifying findings, evidence review history |
-| `usage` | Raw requests, provider-reported tokens, unresolved estimates, tool counts, web search counts, elapsed and phase time, agent/endpoint usage, cache hits, usage by phase |
-| `initial_collection_requests`, `strategy_usage`, `progress_log` | Initial versus follow-up requests; strategist cost and manager decision/operation resource deltas, including progress changes |
-| `approval_wait_seconds` | Human review time, not charged to the execution clock |
-| `tuning_metrics` | Coverage/candidate/search exploration attainment, cap-hit counts, resource utilization, requests per scanned video, examined/matching yield, and account qualification/assessment ratios |
+## Inspect a new live run
 
-Counts in operation progress logs summarize ID lists; final progress and coverage carry the actual IDs. Operation resource deltas exclude the manager call itself; that call is recorded separately. Initial collection counts include the loaded sample's previously charged requests; worker elapsed time does not include video loading. Phase usage includes initial load requests. Reported token usage and unresolved reservation estimates are separate; hosted research has separate call counts and may have separate fees. A null ratio means the denominator was zero. Synthetic runs are explicitly marked and must not be used to estimate live costs.
+The report Usage tab separates requests, tokens, cache counts, unresolved reservations, resource constraints and phases. Discovery must show zero model requests. Numerical qualification and scan coverage are distinct from analytical success. The Coverage tab includes the considered pool and available evidence. Compare model work and outcome quality, not only call count.
 
-For a saved JSON report:
+`outputs/<id>/investigation.sqlite3` contains the persistent journal and saved report. `execution_trace.json` is written by the worker when a report returns. The Execution trace tab can also export the journal-derived trace. Each request has its role, assigned target, timestamps (UTC), duration, reported input/output tokens, cumulative tokens, percent of the investigation's reported tokens, cache metrics if provided, estimated cost if configured, task purpose, prepared SDK hook input, output and validation/repair events. Source IDs and actual retained evidence allow inspection. Raw hidden/encrypted reasoning is not logged. Known credential values are redacted. The trace can contain user input and comment evidence; protect it like the report. Older runs lack newer trace fields.
 
-```powershell
-python -m aia.benchmark --report path\to\investigation.json
+A request that did not return usage is not assumed free. Its reservation remains unresolved and reduces available budget. Usage details missing from the SDK are marked unknown instead of invented. Estimated costs apply configured rates; cache writes and cached inputs have separate fields. Hosted tool fees are not included. Dollar ceilings use a preflight estimate plus maximum output, not a hard provider-side guarantee. Verify actual charges and cache classes using your OpenAI usage and cost exports. Configure explicit pricing only from your provider's current applicable rates; the previous rate table is not hardcoded.
+
+## Caching
+
+Prompts reuse the same versioned static instructions and approved plan ahead of changing evidence. Auto mode selects explicit breakpoints on supported model families with a compatible SDK. The reusable prefix is marked for repeated account/factual tasks; one-off tasks do not request unnecessary explicit writes. The prompt is not padded for caching. Different models, changed prefixes, tool turns, expiration and provider behavior may alter reuse. The trace includes the prefix hash and SDK-reported raw usage for diagnosis. Real cache effectiveness requires a live test. See [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching) and [Agents SDK model settings](https://openai.github.io/openai-agents-python/models/).
+
+## Offline measurement
+
+```sh
+python -m aia.benchmark
+python -m aia.benchmark --scanner
+python -m aia.benchmark --report path/to/report.json
 ```
 
-First tune the coverage/evidence objectives for each type of investigation: examine which objective boundary was reached, which account criteria remain unmet, and whether further useful coverage exists. Then compare measured resource requirements across similar successful and partial runs (including variation and peak use, not only averages). Adjust the advanced resource defaults and technical safeguards independently. Never treat a limit hit as evidence that the task itself was completed.
+The fictional benchmark measures retrieval against known fixture records, not authenticity detection. Existing report comparisons do not invoke inference. Do not interpret scripted model accounting as paid API usage. A fair live comparison uses the same objective, selection, model and comparable evidence and reports changes in coverage, evidence quality, elapsed time, calls, tokens and billed cost.

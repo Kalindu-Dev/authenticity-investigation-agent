@@ -1,53 +1,63 @@
-# AIA v0.5.1 architecture
+# Architecture — v0.6.0
 
-## Control flow
+The production path uses fresh YouTube data and live OpenAI inference. Offline fixtures are restricted to tests and the CLI demo. Previous investigation data is not a dependency.
 
-```text
-Load video → mandatory objective → inclusion/exclusion and settings
-      ↓
-Investigation Strategist (structured Strategy)
-      ↓
-Completion contract → optional user review / numeric overrides
-      ↓
-Investigation Manager (structured next action)
-      ↕
-Python executor → API collection → shared evidence / coverage
-      ↕                         ↓
-Objective-specific specialist reviews (as evidence arrives)
-      ↓
-Final individual / collective synthesis when requested by the strategy
-      ↓
-Local journal + JSON / HTML reports
+## Lifecycle
+
+```mermaid
+flowchart TD
+ A[Load original discussion] --> B[Strategist: discovery + analysis contracts]
+ B --> C[Optional user review]
+ C --> D[Python executes approved discovery]
+ D --> E[Cache API response and index matched evidence]
+ E --> F{Numerical target and reserves met?}
+ F -->|No, expansion permitted| D
+ F -->|Yes or boundary reached| G[Freeze collected evidence]
+ G --> H[Python admits numerically qualified candidates]
+ H --> I[Account Analysis when requested]
+ I --> J[Validate and repair affected findings only]
+ J --> K[Conditional factual research]
+ K --> L{More qualified candidates needed?}
+ L -->|Yes, reserve available| H
+ L -->|No| M[Conditional collective analysis]
+ M --> N[Validate and export report and trace]
 ```
 
-`strategy.py` defines contracts and the available capability registry. The strategist receives the exact user objective, original sample, candidate IDs, configured models, fixed settings, and current usage. It selects permitted methods and scope, initial operation, planned upload window if applicable, full or selective reply coverage, evidence and qualifying criteria, assessment versus qualifying-findings target, specialists, scheduling intervals, included-account effort plan, and final synthesis requirements. These plan values direct work, not configuration recalculation. Model choice is per role, defaulting to `AIA_MODEL`.
+There is no model call during discovery. `Resources.reserve_model()` rejects any attempt in that phase. A new investigation can collect live evidence independently of earlier runs.
 
-The manager receives strategy, available discussion references, real coverage, candidate reviews, remaining resources and previous operations. Actions are `uploads`, `search`, `search_next`, `links`, `scan`, `review`, `replace`, and `finish`. An original-only strategy begins with review, not discovery. Python validates scope, IDs, candidate admissions, repeated queries, required coverage order and repeated unchanged reviews. A manager can adapt the chosen methods' execution within the approved finite coverage window; it cannot silently broaden scope, change completion criteria or change resource limits. Invalid structured decisions receive a bounded repair; for an already-approved required sequence the executor can continue the next videos deterministically. A new investigation is needed to explicitly broaden scope.
+### Planning
 
-## Completion
+`Strategy` specifies scope, approved discovery methods, ordered queries, numerical criteria, coverage limits and objective-specific account/factual/collective instructions. The planner receives the executor's capabilities, relevant original-discussion metadata and a bounded sample of evidence (manual selections prioritized), settings and resource limits. It does not receive the entire history or an unrestricted tool loop. One successful planning invocation is normal; invalid plans can consume configured repair attempts. The plan is validated before execution. Explicit user overrides and approval edits determine `CompletionContract`. Approval wait is excluded from the active time allowance. The UI exposes the plan and criteria.
 
-`completion.py` resolves provisional profile defaults, strategist applicability, explicit user overrides and approval into a validated completion contract. The orchestrator checks numeric floors, current specialist sufficiency and qualifying status, distinct in-scope coverage, terminal scan states and complete pagination independently. In a fixed window all selected discussions must be attempted; inaccessible or partially scanned discussions are recorded as gaps. Evidence-or-coverage mode permits earlier completion when the account objectives are satisfied. The scope can run out even if no account qualifies. Manager finish decisions require a verified boundary; duplicate queries, unchanged reviews, and scan continuations with no measurable progress are rejected or recorded. Failed metadata collection does not cause an unbounded retry loop.
+### Discovery and qualification
 
-In the GUI the review workflow is enabled by default. A worker pauses after planning without making further API/model calls; the user may edit numerical completion objectives and approve or cancel. The method, scope, coverage mode and resource allowances cannot be changed at this point. Human approval time is excluded from worker and discovery deadlines. Strategy planning and initial loading still consume their appropriate resource allowances. Cancel/restart to change the qualitative objective or method.
+`Investigation.discover()` runs the approved methods: preceding uploads, approved topical queries and pages, or linked videos. Original-only has no follow-up. The fixed-coverage mode never expands. Evidence-driven coverage can repeat collection in increments, using the same approved method/scope, up to the maximum. Empty batches do not automatically imply exhaustion. Source exhaustion, incomplete scans, quotas, cancellation and time boundaries are recorded. The user can approve lower or higher objective-appropriate floors.
 
-The report separates the discovery termination reason, final objective achievement, and finalization status. It includes coverage boundaries and failures, specialist evidence-floor attainment, and resource safeguards reached. Completion of a coverage window does not imply that every account met its qualifying criteria.
+`SharedDiscovery` handles metadata, unique video selection, pagination and reply collection. All eligible original-discussion authors are matched during shared scans. `EvidenceStore` deduplicates comment IDs, maintains account/discussion indexes and counts; `InvestigationCache` also stores the temporary normalized records. The ranked admission pool is bounded by Maximum accounts; manual accounts are independent and never replaced. The engine seeks the initial target plus available qualified reserves. A reserve is not an additional model task. No numerical requirement proves suspicious activity. Unqualified manual accounts get an insufficient-evidence result without cross-video model analysis.
 
-## Collection
+`JsonClient` caches successful responses under a normalized endpoint/parameter hash including pagination. It checks this cache before consuming a YouTube request reservation. In-memory source caches and progress cursors also avoid duplicates. Raw data is investigation-local, with expiry; cache files are deleted at normal worker termination, and abandoned caches older than 24 hours are cleaned at later worker startup. Retained evidence and traces are intentionally separate saved outputs; delete them when no longer needed. The preview request occurs before the worker, so the loaded bundle and its measured usage are passed into the run rather than recollected.
 
-`platforms/youtube.py` handles batched video metadata, search pages, original sampling and paginated uploads enumeration. Upload enumeration obtains the original channel's uploads playlist, walks pages, verifies publication date and channel using batched metadata, and selects the latest observed strictly preceding accessible uploads. The playlist's order and availability are not guaranteed to establish exact global publication chronology. Missing metadata, repeated page tokens and observed ordering anomalies are reported. Enumeration can resume within the approved finite target; the fixed preceding-upload window is not silently expanded or replaced. No search call is required for this method.
+### Analysis
 
-`platforms/scanner.py` streams top-level thread pages with embedded replies, matches stable author channel IDs against the bounded candidate pool, deduplicates comments and retains matching evidence plus useful parent context. Full coverage retains all incomplete reply parents and attempts their remaining reply pages; selective coverage prioritizes useful reply work without a fixed reply-budget ratio. Coverage is based on actual pagination and limitations, not merely the video's published comment count. Scanning work is sequential and bounded by approved resource allowances; the scan visit size is a scheduling unit, not a per-video stop. Full coverage requires accessible pagination exhaustion and no known remaining gaps. Channel-wide comment retrieval was deliberately left out pending a separate benchmark; it is not needed for the consecutive-upload implementation.
+Four live model roles: Strategist, Account Analysis (internally `individual`), Factual Verification, Collective Analysis. Content and pattern reasoning are dimensions of the consolidated account task. Separate factual research is conditional on an approved factual task and relevant cited claims, or an explicit factual-only strategy. External source URLs must be returned by the research tool; search is for claims, not commenter identity. Collective analysis is conditional on the approved plan, settings and suitable retained target accounts. Reserve candidates can replace semantically inadequate results; ordinary behavior completes an assessment target. An explicit qualifying-findings target differs from an assessment target. The engine never collects more YouTube evidence after model analysis starts.
 
-`selection.py` resolves included/excluded references from the original sample. Including an identified comment includes its author. Included and excluded selections cannot conflict. Comments without stable author IDs cannot nominate an account. Excluded records are filtered from retained evidence and cannot nominate candidates. A bounded pool of eligible agent-selected accounts is ranked by user preference and objective. All its IDs can be matched during shared scanning, avoiding repeated scans when admitting replacements. Reported assessments distinguish admitted candidates from the pre-scanned reserve pool.
+Prepared text uses a stable developer prefix and a variable evidence packet with original/follow-up distinctions, counts, selected metadata and limitations. Whole records are omitted when necessary and omissions reported. Explicit caching is selected only where model and SDK fields support it; no cache-hit guarantee. Evidence validation checks visible IDs, exact quote substrings, account/discussion boundaries and group relationships. Invalid findings alone may receive a targeted repair; accepted items are retained, incomplete assessments marked accordingly. A repair can be omitted if no adequate evidence or allowance remains. Valid references do not prove semantic correctness.
 
-## Evaluation
+### Resource accounting and outputs
 
-The content specialist interprets claims and narratives; factual verification evaluates concrete factual claims and can use hosted web search; the pattern specialist examines consistency, participation, timing, repetition and interactions. Strategist-selected specialists progressively review evidence packets. `EvidenceReview` has an independent sufficiency state and qualifying state, exact quotes, evidence IDs, gaps and optional source URLs. A positive factual qualifying finding requires actual URLs returned by the research tool. Source provenance does not independently establish scientific accuracy. The factual specialist is instructed to research claims rather than user identities. Evidence packets may still contain public comment text, video metadata and references; hosted search is optional.
+`Resources` maintains serial reservations, independent safeguards, phase and per-role usage. Token estimates before calls are conservative heuristics, not exact provider billing. Missing usage remains unresolved. Tool fees are separate. `Journal` stores SDK hook request/response events, durations, reported tokens, cache details, source URLs, validation and repair events, with known credentials redacted and reasoning excluded. The trace joins stable call and invocation IDs and computes cumulative reported usage and proportions; the SDK hook is not a byte-exact HTTP log.
 
-Scheduling batch sizes are chosen by the strategy, not treated as universal evidence thresholds. Previous evaluations and new evidence support iterative judgment; unchanged evidence can be reevaluated at the final coverage boundary. Records not reviewed due to a limit are identified. Negative assessments remain in reports. Replacements only fill unmet agent-selected slots, never replace included accounts, and may reuse previously retained evidence. Included effort translates into planned coverage and strategic stop criteria; it is not a per-account request budget. Final individual and collective analysis are optional; existing signal-specific citation validation and collective repair/summary-only fallback remain.
+The worker uses a local background thread and SQLite journal. Streamlit refreshes real progress and renders the approved phase indicator. The final report provides four evidence-based display labels with expanded supporting details, no authenticity probability. Synthetic and partial results cannot receive a positive suspicious-activity label. JSON report schema is 7; trace schema is 1. Prior report schemas remain accessible through the saved investigation workspace where supported.
 
-## Resource and persistence layers
+## Main modules
 
-`config.py` holds fixed settings; `limits.py` defines broad technical validation bounds. `resources.py` counts every actual request attempt and model usage, enforces reserves, budgets, time and cancellation. Provider token usage is reconciled after requests; unresolved reservations are reported. The hosted web search tool has separately tracked calls and may have additional fees. No historical resource prediction or adaptive reply quota allocation is active.
-
-`jobs.py` uses a local worker and SQLite journal. API request attempts made during Load video count toward the investigation allowance and persistent daily quota. `quota.py` uses Pacific-time local quota days in a separate SQLite ledger, shared by workers and previews in the same output directory. The ledger is a local estimate, not a Google Cloud quota query. `ui.py` maintains the Streamlit workspace, activity, reports and downloads. `reporting/writer.py` exports schema 6, including structured strategy, actions, reviews, required coverage, actual usage and evidence, proposed/approved contracts, discovery-stop and final progress, strategy/manager/action resource deltas, phase usage and explicit-denominator tuning ratios. Older journals can still be opened; they are not used for calibration. Crash-resume and live budget changes remain unsupported.
+| Module | Responsibility |
+|---|---|
+| `strategy.py`, `completion.py` | Validated plan and numerical completion contract |
+| `orchestrator.py`, `discovery.py`, `selection.py` | Deterministic executor and candidate admission |
+| `state.py`, `cache.py`, `platforms/` | Deduplicated records and temporary API caching |
+| `agents/context.py`, `agents/prompts.py` | Planner capabilities, stable prompt and evidence packets |
+| `agents/openai_backend.py` | Live SDK roles and request telemetry |
+| `validation.py`, `models.py`, `analysis/` | Typed results, citation validation and deterministic patterns |
+| `config.py`, `resources.py`, `quota.py` | Independent resource controls |
+| `jobs.py`, `ui.py`, `presentation.py`, `reporting/` | Lifecycle, persistence and reports |

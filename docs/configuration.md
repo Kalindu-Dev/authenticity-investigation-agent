@@ -1,77 +1,46 @@
-# Configuration and resource limits — v0.5.1
+# Configuration — v0.6.0
 
-## Investigation settings
+Depth and completion objectives never automatically raise resource allowances. Profile values are starting planning defaults, not fixed provider budgets. The Strategist can propose objective-specific criteria, explicit overrides take precedence, and the review step displays the actual contract. Original-only requires zero additional-discussion evidence.
 
-These control the user's objective, not resource predictions.
+| Profile | Initial coverage | Expansion | Maximum coverage | Additional comments | Additional videos | Search topics/pages |
+|---|---:|---:|---:|---:|---:|---|
+| Quick | 15 | 15 | 60 | 10 | 5 | 3 / 1 |
+| Balanced | 50 | 50 | 200 | 30 | 15 | 6 / 2 |
+| Thorough | 100 | 100 | 500 | 50 | 25 | 10 / 3 |
 
-| Setting | Default / behavior |
-|---|---|
-| YouTube video URL | Required |
-| What do you want to find? | Required for a live investigation |
-| Accounts/comments to include | Optional, investigated independently of agent-selected targets |
-| Accounts/comments to exclude | Optional, conflicts rejected |
-| Target accounts | 10 agent-selected accounts meeting the strategy's target mode |
-| Maximum accounts to consider | 20 agent-selected candidates including replacements |
-| Account selection priority | Relevance order; alternative Most likes |
-| Included account investigation effort | Extended; Standard, Extended, Maximum |
+Initial automatic target: 10. Maximum accounts: 20. Ranking: Most likes (`score`). Reserve candidates: up to 3 within the maximum-minus-target room, if included in the approved strategy. Maximum configurable candidate pool is 5,000; the actual pool is limited by the eligible sampled original authors. Manual selection is separate. Fixed coverage stays fixed. Evidence-driven expansion is bounded by maximum coverage and other safeguards.
 
-The strategist decides which completion mode and evidence criteria are appropriate. Included accounts are never replaced. An effort preference informs the shared coverage window. Negative assessments remain in the report.
+## Direct AI impact
 
-### Provisional depth profiles
+| Setting | Default |
+|---|---:|
+| Model requests | 40 |
+| Total input tokens | 200,000 |
+| Total output tokens | 30,000 |
+| Maximum output tokens per request | 4,000 |
+| Maximum prepared context characters | 120,000 |
+| Model timeout | 600 seconds |
+| Maximum factual SDK turns | 8 |
+| Strategy repair allowance | 1 |
+| Finding repair enabled | Yes (one targeted repair packet per assessment) |
+| Protected analysis requests | 4 |
+| Protected analysis input/output tokens | 30,000 / 8,000 |
+| Account, factual and collective analysis | Enabled, conditional on strategy/evidence |
+| Hosted web verification | Enabled, conditional factual tool |
+| Prompt caching | Auto |
 
-| Starting objective | Quick | Balanced | Thorough |
-|---|---:|---:|---:|
-| Distinct follow-up discussions | 15 | 50 | 100 |
-| Distinct topical queries, if search applies | 3 | 6 | 10 |
-| Result pages per topical query | 1 | 2 | 3 |
+Blank per-role model fields inherit `AIA_MODEL`. There is no Manager, Content or Patterns model in the new live path; old configuration fields for these roles remain readable for compatibility. Model turns are not the same as individual API requests. One non-research task normally has one request; invalid planning, targeted repairs and factual tools may require additional requests. Preparation/estimation may block a call even if measured cumulative tokens are below a ceiling. These are application safeguards, not a purchased token balance or a guarantee of exact billing.
 
-These are starting investigation objectives, not resource allocations. The strategist may propose a different discussion window if the objective warrants it, especially for an explicit user-requested window. The user can override the profile, optionally specify additional comment/video floors, and edit the proposed numerical contract before approving it. Original-only strategies use no follow-up coverage or search objectives. Search exploration objectives are finite breadth/depth boundaries, distinct from API quotas. They do not require using every allowed query when the task is already complete.
+Optional prices per million tokens: normal input, cached input, cache writes, output. A monetary ceiling requires input and output prices and disabling hosted research (tool fees are not included). Unknown cache classifications use conservative configured rates. For different per-role prices the UI uses one configured set of rates, so enter conservative applicable values. Provider billing exports remain authoritative.
 
-Three completion modes are supported: `fixed_coverage` (attempt the entire specified window and separately track full coverage), `evidence_or_coverage` (validated account objectives can end discovery early, otherwise stop at the finite coverage boundary), and `original_only` (evaluate the loaded discussion). Numerical evidence floors are checked by Python along with current specialist reviews; there are no universal minimum counts. An insufficient or negative result does not require spending the rest of the resource allowance. The manager cannot override the approved scope or finish prematurely based solely on prose.
+## Indirect AI impact
 
-## Advanced resource limits
+Depth, coverage, qualification floors and account selection affect the evidence and number of eligible analytical tasks. They do not trigger calls on configuration change or during collection. Raising the maximum candidate count does not analyze all those candidates. Settings that disable analysis can yield a collection-only or factual-only report.
 
-The following are reduced from the v0.5.0 allowances but still generous provisional defaults for quality-first live testing. They are **allowances, not planned consumption**. They do not change automatically when objectives, account counts or effort change. You may reduce them before a run. A higher quota value does not grant a higher provider quota.
+## Operational and YouTube settings
 
-| Setting | Internal field | Default |
-|---|---|---:|
-| YouTube collection requests | `collection_limit` | 4,000 |
-| YouTube search requests | `search_limit` | 100 |
-| Local daily collection allowance | `daily_collection_limit` | 10,000 |
-| Local daily search allowance | `daily_search_limit` | 100 |
-| Initial discussion sample | `initial_comments` | 300 |
-| Initial extra reply requests | `initial_reply_requests` | 20 |
-| Top-level pages per video | `followup_pages` | 1,000 |
-| Extra reply requests per video | `followup_reply_requests` | 2,000 |
-| Top-level pages per visit | `scan_batch_pages` | 20 |
-| Results per search | `search_results` | 50 |
-| Maximum visited video bundles | `max_videos` | 2,000 |
-| Maximum retained evidence records | `max_evidence` | 100,000 |
-| Overall execution time | `timeout_seconds` | 90 min |
-| Protected analysis time | `analysis_time_reserve` | 10 min |
-| Model requests | `model_requests` | 200 |
-| Protected analysis requests | `analysis_reserve` | 30 |
-| Input tokens | `input_tokens` | 4,000,000 |
-| Output tokens | `output_tokens` | 600,000 |
-| Protected analysis input | `analysis_input_reserve` | 500,000 |
-| Protected analysis output | `analysis_output_reserve` | 120,000 |
-| Max output per model response | `max_output_tokens` | 24,000 |
-| Prepared context characters | `context_chars` | 480,000 |
-| Model request timeout | `model_timeout_seconds` | 10 min |
-| SDK turns per execution | `agent_turns` | 32 |
-| Additional YouTube retry attempts | `retries` | 2 |
-| Factual hosted web verification | `web_verification` | Enabled |
-| Estimated token spending cap | `spending_limit` | Disabled |
-| Models by agent role | `*_model` | Inherit `.env` `AIA_MODEL` |
+Strategy approval on by default. Overall execution 90 minutes, with 10 minutes protected for analysis. Approval waiting pauses the active clock. Temporary cache on, 24-hour response expiry. Raw cache removed at worker termination; abandoned-file cleanup runs when another investigation starts. Retained reports and traces need separate deletion. These operational controls do not intrinsically cause model calls.
 
-All durations shown in the GUI are minutes; internal settings and JSON preserve seconds. The approved values are fixed for one run. Initial sampling/retry changes require reloading the video. The loaded sample's API attempts count toward the overall run allowance, but loading time is recorded separately from worker time.
+Default YouTube application ceilings: 100 search requests and 4,000 collection requests per investigation; local daily safeguards 100 search requests and 10,000 collection units. Initial sample 300 comments, up to 20 extra reply requests; follow-up top-level cap 1,000 pages per video and reply cap 2,000 requests per video. Scan chunks 20 pages. Evidence cap 100,000 records, video cap 2,000. Actual coverage depends on accessible data, local and provider limits. Provider quota rules can change; check the console. Local daily counts use Pacific time. Cache hits are counted separately from provider calls. No quota circumventing behavior.
 
-The local daily ledger uses `America/Los_Angeles` (Pacific Time) and tracks attempts made in the same output directory. It does not know about external apps or keys/projects. The v0.4.0 UTC ledger is preserved, not converted; v0.5.0 introduced the Pacific ledger; v0.5.1 uses the same ledger. When upgrading mid-quota-day, inspect actual Cloud usage before beginning a large run. Provider quota responses remain authoritative.
-
-The overall resource reserves protect final review/synthesis; they are part of the total, not extra. Individual/specialist synthesis leaves a bounded tail for collective analysis when appropriate. The output allowance is conservatively reserved before each model call, and input usage is estimated and reconciled. A chosen model may have smaller provider-side context/output limits than the configured values. Choose compatible models. The broad technical ceilings in `limits.py` exist to prevent invalid configurations; they are not empirically tuned recommendations.
-
-OpenAI usage may be expensive at these provisional defaults. Optional estimated token spending requires both prices and disables hosted web research because its fees are separate. Estimates use the supplied uniform prices and cannot guarantee a provider billing total. Use actual provider usage and billing controls as well. Cancel an unnecessary run from the activity panel.
-
-## Removed mechanisms
-
-Automatic budget calculation, historical calibration/report imports, dependent recalculation, universal fixed minimum/desired evidence thresholds, shared-pass caps, and automatic reply-share allocation are removed. Existing run history, resource measurement, local quota tracking, selective reply collection, API batching, coverage tracking and protected analysis resources remain. A strategy proposes the completion contract and review intervals, and the manager adapts operations inside the approved objective and resource boundaries. Changing profiles or completion objectives never recalculates resource limits.
+`Settings` and `HARD_LIMITS` validate inputs including reserve/total relations, explicit coverage boundaries, exclusion conflicts and output limits. Approval edits cannot change the method or completion mode. Follow-up contracts need a positive numerical floor. Very small budgets may prevent planning or finalization; incomplete outcomes are reported rather than fabricating results.
