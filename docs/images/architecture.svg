@@ -65,7 +65,7 @@
   <text x="460" y="513" class="note center">When relevant</text>
   <rect x="613" y="411" width="260" height="124" rx="9" class="agent"/>
   <use href="#agent-icon" x="731" y="419" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#agent-icon"/>
-  <text x="743" y="469" class="heading center">Collective Analyst</text>
+  <text x="743" y="469" class="heading center">Collective Analyst Agent</text>
   <text x="743" y="490" class="small center">Compares account behavior</text>
   <text x="743" y="513" class="note center">When applicable</text>
   <path d="M460 553 V583" class="connector"/>
